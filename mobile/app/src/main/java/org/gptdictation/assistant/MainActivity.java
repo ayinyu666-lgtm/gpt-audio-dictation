@@ -3,6 +3,7 @@ package org.gptdictation.assistant;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
@@ -10,6 +11,7 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.graphics.drawable.GradientDrawable;
+import android.media.projection.MediaProjectionConfig;
 import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -23,6 +25,7 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -69,9 +72,13 @@ public final class MainActivity extends Activity {
     private Button stopButton;
     private TextView eventText;
     private TextView serviceHint;
+    private Button providerButton;
+    private Button geminiLanguageButton;
     private TextView diagnosticValue;
     private TextView probeResult;
+    private Button projectionButton;
     private TextView projectionStatus;
+    private int projectionFeedback = R.string.projection_off;
 
     private SeekBar secondsBar;
     private SeekBar pauseBar;
@@ -197,20 +204,38 @@ public final class MainActivity extends Activity {
 
         card.addView(divider());
 
+        providerButton = new Button(this, null, 0, R.style.GadButton);
+        providerButton.setAllCaps(false);
+        providerButton.setOnClickListener(v -> chooseProvider());
+        card.addView(providerButton, matchWrap());
+
+        geminiLanguageButton = new Button(this, null, 0, R.style.GadButton);
+        geminiLanguageButton.setOnClickListener(v -> chooseGeminiLanguage());
+        LinearLayout.LayoutParams languageParams = matchWrap();
+        languageParams.topMargin = dp(8);
+        card.addView(geminiLanguageButton, languageParams);
+
         LinearLayout actions = row();
         Button start = new Button(this, null, 0, R.style.GadButtonPrimary);
-        start.setText(R.string.btn_start);
+        start.setAllCaps(false);
         start.setOnClickListener(v -> start());
         actions.addView(start, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.35f));
         Button stop = new Button(this, null, 0, R.style.GadButton);
         stop.setText(R.string.btn_pause);
-        stop.setOnClickListener(v -> DictationService.stop("已停止；当前录音由你处理"));
+        stop.setOnClickListener(v -> {
+            DictationService.stop("已停止；当前录音由你处理");
+            ProjectionService.stop(this);
+            setProjectionFeedback(R.string.projection_off);
+        });
         stopButton = stop;
         startButton = start;
         LinearLayout.LayoutParams stopParams = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         stopParams.leftMargin = dp(8);
         actions.addView(stop, stopParams);
-        card.addView(actions);
+        LinearLayout.LayoutParams actionsParams = matchWrap();
+        actionsParams.topMargin = dp(8);
+        card.addView(actions, actionsParams);
+        renderProvider();
 
         Button accessibility = new Button(this, null, 0, R.style.GadButtonLink);
         accessibility.setText(R.string.open_accessibility);
@@ -222,12 +247,20 @@ public final class MainActivity extends Activity {
         // High-speed frame source: optional and separately authorised. MediaProjection
         // needs a per-start consent dialog, so the button exists for the user to opt in;
         // without it the accessibility screenshot path keeps working exactly as before.
-        Button projection = new Button(this, null, 0, R.style.GadButton);
-        projection.setText("启用高速取帧（需授权录屏）");
-        projection.setOnClickListener(v -> requestProjection());
+        projectionButton = new Button(this, null, 0, R.style.GadButton);
+        projectionButton.setText(R.string.btn_projection);
+        projectionButton.setOnClickListener(v -> {
+            if (ProjectionService.isRunning()) {
+                ProjectionService.stop(this);
+                setProjectionFeedback(R.string.projection_off);
+            } else {
+                requestProjection();
+            }
+        });
         LinearLayout.LayoutParams projectionParams = matchWrap();
         projectionParams.topMargin = dp(8);
-        card.addView(projection, projectionParams);
+        card.addView(projectionButton, projectionParams);
+        card.addView(description(R.string.projection_hint), matchWrap());
 
         projectionStatus = new TextView(this, null, 0, R.style.GadItemDesc);
         projectionStatus.setTextColor(getColor(R.color.gad_text_secondary));
@@ -239,13 +272,23 @@ public final class MainActivity extends Activity {
 
     /** Ask for the one-shot MediaProjection consent; the service starts from onActivityResult. */
     private void requestProjection() {
+        if (ProjectionService.isRunning()) return;
         MediaProjectionManager manager =
                 (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
         if (manager == null) {
-            projectionStatus.setText("此设备不支持录屏取帧，继续使用无障碍截图");
+            setProjectionFeedback(R.string.projection_unavailable);
             return;
         }
-        startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_PROJECTION);
+        // Our waveform crop uses screen coordinates. The single-app picker can also
+        // bring the chosen app forward before the user presses Open Assistant.
+        try {
+            Intent consent = Build.VERSION.SDK_INT >= 34
+                    ? manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+                    : manager.createScreenCaptureIntent();
+            startActivityForResult(consent, REQUEST_PROJECTION);
+        } catch (RuntimeException error) {
+            setProjectionFeedback(R.string.projection_unavailable);
+        }
     }
 
     /**
@@ -528,21 +571,31 @@ public final class MainActivity extends Activity {
             stateDot.setBackgroundTintList(ColorStateList.valueOf(stateColor(message)));
         }
         eventText.setText(message);
-        serviceHint.setText(connected ? R.string.service_on_hint : R.string.service_off_hint);
+        serviceHint.setText(connected ? getString(R.string.service_on_hint, selectedProvider().displayName)
+                : getString(R.string.service_off_hint));
         if (startButton != null) startButton.setEnabled(connected);
-        if (stopButton != null) stopButton.setEnabled(connected);
+        if (stopButton != null) stopButton.setEnabled(connected || ProjectionService.isRunning());
         if (diagnosticValue != null) diagnosticValue.setText(DictationService.diagnosticStatus());
         if (envValue != null) envValue.setText(DictationService.environmentSummary());
         if (envRounds != null) envRounds.setText(DictationService.learnedRounds());
-        if (projectionStatus != null) {
-            if (ProjectionService.isRunning()) {
-                // Live capture diagnostics: how many frames arrived, how stale the newest one
-                // is, and the last crop actually copied. Without this, "no wave lines" in the
-                // field could only be diagnosed from an adb log after the fact.
-                projectionStatus.setText("高速取帧运行中：" + ProjectionCapture.stats());
-            } else {
-                projectionStatus.setText("高速取帧未开启：当前使用无障碍截图（较慢）");
-            }
+        renderProjectionStatus();
+    }
+
+    private void setProjectionFeedback(int message) {
+        projectionFeedback = message;
+        renderProjectionStatus();
+    }
+
+    private void renderProjectionStatus() {
+        if (projectionStatus == null) return;
+        boolean running = ProjectionService.isRunning();
+        projectionButton.setEnabled(true);
+        projectionButton.setText(running ? R.string.btn_projection_stop : R.string.btn_projection);
+        if (running) {
+            projectionFeedback = R.string.projection_off;
+            projectionStatus.setText(getString(R.string.projection_on, ProjectionCapture.stats()));
+        } else {
+            projectionStatus.setText(projectionFeedback);
         }
     }
 
@@ -564,15 +617,69 @@ public final class MainActivity extends Activity {
 
     // ------------------------------------------------------------- behaviours
 
+    private DictationProvider selectedProvider() {
+        return DictationProvider.fromSetting(getSharedPreferences("settings", MODE_PRIVATE)
+                .getString(DictationProvider.PREF_PROVIDER, null));
+    }
+
+    private GeminiSessionPrompt.Language geminiLanguage() {
+        return GeminiSessionPrompt.Language.fromSetting(getSharedPreferences("settings", MODE_PRIVATE)
+                .getString(GeminiSessionPrompt.PREF_LANGUAGE, null));
+    }
+
+    private void renderProvider() {
+        DictationProvider provider = selectedProvider();
+        providerButton.setText(getString(R.string.provider_selected, provider.displayName));
+        startButton.setText(getString(R.string.btn_start, provider.displayName));
+        geminiLanguageButton.setVisibility(provider == DictationProvider.GEMINI ? View.VISIBLE : View.GONE);
+        if (provider == DictationProvider.GEMINI) {
+            geminiLanguageButton.setText(getString(R.string.gemini_language_selected, geminiLanguage().displayName));
+        }
+    }
+
+    private void chooseProvider() {
+        DictationProvider[] providers = DictationProvider.values();
+        CharSequence[] names = new CharSequence[providers.length];
+        for (int i = 0; i < providers.length; i++) names[i] = providers[i].displayName;
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.provider_title)
+                .setSingleChoiceItems(names, selectedProvider().ordinal(), (dialog, index) -> {
+                    getSharedPreferences("settings", MODE_PRIVATE).edit()
+                            .putString(DictationProvider.PREF_PROVIDER, providers[index].setting).apply();
+                    renderProvider();
+                    renderStatus();
+                    dialog.dismiss();
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    private void chooseGeminiLanguage() {
+        GeminiSessionPrompt.Language[] languages = GeminiSessionPrompt.Language.values();
+        CharSequence[] names = new CharSequence[languages.length];
+        for (int i = 0; i < languages.length; i++) names[i] = languages[i].displayName;
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.gemini_language_title)
+                .setSingleChoiceItems(names, geminiLanguage().ordinal(), (dialog, index) -> {
+                    getSharedPreferences("settings", MODE_PRIVATE).edit()
+                            .putString(GeminiSessionPrompt.PREF_LANGUAGE, languages[index].setting).apply();
+                    renderProvider();
+                    dialog.dismiss();
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
     private void start() {
         Integer value = RecordingSettings.parseSeconds(String.valueOf(secondsBar.getProgress() + RecordingSettings.MIN_SECONDS));
         if (value == null) {
             eventText.setText(R.string.hint_max_seconds_range);
             return;
         }
-        Intent launch = getPackageManager().getLaunchIntentForPackage("com.openai.chatgpt");
+        DictationProvider provider = selectedProvider();
+        Intent launch = getPackageManager().getLaunchIntentForPackage(provider.launchPackage);
         if (launch == null) {
-            eventText.setText("未找到 ChatGPT，请先安装并登录");
+            Toast.makeText(this, getString(R.string.provider_missing, provider.displayName), Toast.LENGTH_LONG).show();
             return;
         }
         if (!DictationService.start(value, pauseBias())) {
@@ -580,7 +687,11 @@ public final class MainActivity extends Activity {
             return;
         }
         getSharedPreferences("settings", 0).edit().putInt("seconds", value).apply();
-        startActivity(launch);
+        try {
+            startActivity(launch);
+        } catch (ActivityNotFoundException | SecurityException error) {
+            DictationService.stop(getString(R.string.provider_launch_failed, provider.displayName));
+        }
     }
 
     private int pauseBias() {
@@ -606,9 +717,7 @@ public final class MainActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode != REQUEST_PROJECTION) return;
         if (resultCode != RESULT_OK || data == null) {
-            if (projectionStatus != null) {
-                projectionStatus.setText("未授权录屏，继续使用无障碍截图（较慢）");
-            }
+            setProjectionFeedback(R.string.projection_declined);
             return;
         }
         Intent service = new Intent(this, ProjectionService.class);
@@ -616,10 +725,9 @@ public final class MainActivity extends Activity {
         service.putExtra(ProjectionService.EXTRA_RESULT_DATA, data);
         try {
             startForegroundService(service);
-            if (projectionStatus != null) projectionStatus.setText("高速取帧已启动");
+            setProjectionFeedback(R.string.projection_requested);
         } catch (RuntimeException error) {
-            // Some ROMs refuse a mediaProjection foreground service started this way.
-            if (projectionStatus != null) projectionStatus.setText("启动失败，继续使用无障碍截图");
+            setProjectionFeedback(R.string.projection_unavailable);
         }
     }
 

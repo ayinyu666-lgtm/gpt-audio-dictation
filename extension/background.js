@@ -34,16 +34,16 @@ chrome.runtime.onStartup.addListener(() => { ensureChatgptTab(); });
 chrome.runtime.onInstalled.addListener(() => { ensureChatgptTab(); });
 
 /** 往本地落盘服务发一次请求；内容写入磁盘可能稍慢，/save 单独给足时间。 */
-async function postToWriter(path, payload, timeoutMs = 6000) {
+async function postToWriter(path, payload, timeoutMs = 6000, headers = {}) {
   try {
     const res = await fetch(WRITER_URL + path, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...headers },
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(timeoutMs)
     });
-    const data = await res.json().catch(() => ({}));
-    return { ok: res.ok && data.ok !== false, status: res.status, ...data };
+    const data = await res.json().catch(() => null);
+    return { ...data, ok: res.ok && data?.ok === true, status: res.status };
   } catch (e) {
     return { ok: false, error: String(e.message || e) };
   }
@@ -55,16 +55,18 @@ chrome.runtime.onMessage.addListener((msg, _sender, respond) => {
 
   if (msg.type === 'relaySave') {
     (async () => {
-      const r = await postToWriter('/save', msg.payload, 20000);
-      respond(r.ok
-        ? { ok: true, file: r.file, duplicate: !!r.duplicate, saveId: r.saveId || msg.payload?.saveId, status: r.status }
+      const r = await postToWriter('/save', msg.payload, 12000);
+      const saveId = msg.payload?.saveId;
+      const confirmed = r.ok && typeof r.file === 'string' && r.file.length > 0 && (!saveId || r.saveId === saveId);
+      respond(confirmed
+        ? { ok: true, file: r.file, duplicate: !!r.duplicate, saveId: r.saveId || saveId, status: r.status }
         : {
             ok: false,
             status: r.status,
             retryable: r.retryable !== false,
             code: r.code || '',
-            saveId: r.saveId || msg.payload?.saveId,
-            error: r.error || '本地落盘服务没在运行'
+            saveId: saveId || r.saveId,
+            error: r.status ? (r.error || '本地落盘服务未确认这段已写入') : '无法连接本地落盘服务，请启动 writer\\start-writer.bat'
           });
     })();
     return true;
@@ -75,11 +77,29 @@ chrome.runtime.onMessage.addListener((msg, _sender, respond) => {
     return true;
   }
 
+  if (msg.type === 'archiveWriter') {
+    const paths = { chooseFolder: '/archive/choose-folder', readFolder: '/archive/read-folder', writeFile: '/archive/write-file' };
+    if (!Object.hasOwn(paths, msg.action)) {
+      respond({ ok: false, error: '未知的会话归档请求' });
+      return false;
+    }
+    (async () => {
+      const result = await postToWriter(paths[msg.action], msg.payload || {}, 20000, { 'x-gad-archive': '1' });
+      respond(result.status ? result : { ...result, error: '无法连接本地落盘服务，请启动 writer\\start-writer.bat' });
+    })();
+    return true;
+  }
+
   if (msg.type === 'writerPing') {
     (async () => {
       try {
         const res = await fetch(WRITER_URL + '/ping', { signal: AbortSignal.timeout(3000) });
-        respond({ ok: true, ...(await res.json()) });
+        const result = await res.json();
+        if (!res.ok || result?.ok !== true || result?.service !== 'gpt-auto-dictation-writer') {
+          respond({ ok: false, error: '8799 端口未返回本地落盘服务状态' });
+          return;
+        }
+        respond(result);
       } catch (e) {
         respond({ ok: false, error: String(e.message || e) });
       }
@@ -146,7 +166,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, respond) => {
   }
 
   if (msg.type === 'openChatgptNew') {
-    chrome.tabs.create({ url: 'https://chatgpt.com/', active: true });
+    const url = msg.provider === 'gemini' ? 'https://gemini.google.com/app' : 'https://chatgpt.com/';
+    chrome.tabs.create({ url, active: true });
     return false;
   }
 

@@ -1,0 +1,459 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
+
+const hook = readFileSync(new URL('../../extension/page-hook.js', import.meta.url), 'utf8');
+
+function mockPage({
+  waitForPermission = false,
+  waitForAudioContext = false,
+  pathname = '/c/recording-test',
+  sendPrompt = false,
+  promotePrompt = true,
+  reportNavigation = false,
+  startsHidden = false,
+  duplicateHiddenMic = false
+} = {}) {
+  let time = 100000;
+  let timerId = 0;
+  const timers = new Map();
+  const location = new URL(pathname, 'https://fixture.invalid');
+  let receiveMessage;
+  let receiveClick;
+  let routeChanged;
+  let ui = 'idle';
+  let starts = 0;
+  let cancellations = 0;
+  let sends = 0;
+  let samples = 0;
+  let resumes = 0;
+  let pageError;
+  let generating = false;
+  let micDisabled = false;
+  let sendDisabled = false;
+  const stream = {};
+  const permission = Promise.withResolvers();
+  const audioContextReady = Promise.withResolvers();
+  const composer = { innerText: '', focus() {} };
+  const capture = {
+    get disabled() { return micDisabled; },
+    getAttribute: () => null,
+    click() {
+      starts += 1;
+      const clickedPath = location.pathname;
+      ui = 'starting';
+      navigator.mediaDevices.getUserMedia({ audio: true }).then(
+        (received) => {
+          assert.strictEqual(received, stream);
+          if (location.pathname === clickedPath) ui = 'recording';
+        },
+        (error) => {
+          if (location.pathname === clickedPath) ui = 'idle';
+          pageError = error;
+        }
+      );
+    }
+  };
+  const hiddenMic = { getClientRects: () => [], click() { throw Error('Clicked hidden microphone'); } };
+  const cancel = { getAttribute: () => null, click() { cancellations += 1; ui = 'idle'; } };
+  const send = {
+    get disabled() { return sendDisabled; },
+    getAttribute: () => null,
+    click() {
+      sends += 1;
+      if (!sendPrompt) return;
+      composer.innerText = '';
+      generating = true;
+      micDisabled = true;
+      if (promotePrompt) navigate(typeof promotePrompt === 'string' ? promotePrompt : '/c/prompt-created-chat');
+    }
+  };
+  const navigator = {
+    mediaDevices: {
+      getUserMedia: () => waitForPermission && starts === 1 ? permission.promise : Promise.resolve(stream)
+    }
+  };
+  const document = {
+    visibilityState: startsHidden ? 'hidden' : 'visible',
+    body: { innerText: '' },
+    addEventListener(type, callback) {
+      assert.equal(type, 'click');
+      receiveClick = callback;
+    },
+    execCommand(command, _showUi, text) {
+      if (command === 'insertText') composer.innerText = text;
+      else if (command === 'delete') composer.innerText = '';
+      return true;
+    },
+    querySelector(selector) {
+      if (selector.includes('contenteditable')) return composer;
+      if (selector === 'button[aria-label="听写"]' && ui === 'idle') return duplicateHiddenMic ? hiddenMic : capture;
+      if (selector === 'button[aria-label="正在启动听写；点击可取消"]' && ui === 'starting') return cancel;
+      if (selector === 'button[aria-label="停止听写"]' && ui === 'recording') return cancel;
+      if (selector === '[data-testid="send-button"]') return send;
+      if (selector === 'button[aria-label="停止"]' && generating) return cancel;
+      return null;
+    },
+    querySelectorAll(selector) {
+      if (duplicateHiddenMic && selector === 'button[aria-label="听写"]') return [hiddenMic, capture];
+      if (selector.startsWith('a[href="/"')) {
+        return [{ click() { document.body.innerText = ''; navigate('/'); } }];
+      }
+      return [];
+    }
+  };
+  const window = {
+    addEventListener(type, callback) {
+      assert.equal(type, 'message');
+      receiveMessage = callback;
+    },
+    postMessage() {},
+    navigation: reportNavigation ? {
+      addEventListener(type, callback) {
+        assert.equal(type, 'currententrychange');
+        routeChanged = callback;
+      }
+    } : undefined,
+    AudioContext: class {
+      sampleRate = 48000;
+      resume() {
+        resumes += 1;
+        return waitForAudioContext ? audioContextReady.promise : Promise.resolve();
+      }
+      createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+      createAnalyser() {
+        return {
+          disconnect() {},
+          getFloatTimeDomainData(buffer) { samples += 1; buffer.fill(0.01); }
+        };
+      }
+    }
+  };
+  const localStorage = { length: 0, getItem: () => null, setItem() {}, removeItem() {} };
+  const schedule = (callback, delay, interval = 0) => {
+    const id = ++timerId;
+    timers.set(id, { callback, at: time + delay, interval });
+    return id;
+  };
+  const clear = (id) => timers.delete(id);
+  runInNewContext(hook, {
+    window, document, navigator, location, localStorage, URL,
+    Date: class extends Date { static now() { return time; } },
+    setTimeout: schedule,
+    setInterval: (callback, delay) => schedule(callback, delay, delay),
+    clearTimeout: clear,
+    clearInterval: clear
+  });
+  const command = (type, payload) => receiveMessage({ data: { __gad: true, dir: 'main', type, payload } });
+  command('config', { autoInjectPrompt: sendPrompt, saveEnabled: false });
+
+  function navigate(path, { keepComposer = false, navigationType = 'push', trustedLink = false } = {}) {
+    if (trustedLink) {
+      const link = new URL(path, location.href);
+      receiveClick?.({ isTrusted: true, button: 0, target: { closest: () => link } });
+    }
+    location.href = new URL(path, location.href).href;
+    if (!keepComposer) {
+      ui = 'idle';
+      composer.innerText = '';
+    }
+    routeChanged?.({ navigationType });
+  }
+
+  return {
+    command,
+    navigate,
+    permission,
+    stream,
+    pageError: () => pageError,
+    resumeCount: () => resumes,
+    snapshot: () => window.__gadMain.api.snapshot(),
+    counts: () => ({ starts, cancellations, sends, samples }),
+    enableDictation() { micDisabled = false; },
+    disableSend() { sendDisabled = true; },
+    finishTurn() { ui = 'idle'; composer.innerText = 'speech transcription'; },
+    limitReached() { document.body.innerText = '此对话已达到上限'; },
+    async advanceBy(ms) {
+      const until = time + ms;
+      await new Promise(setImmediate);
+      for (;;) {
+        const next = [...timers.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+        if (!next || next[1].at > until) break;
+        const [id, timer] = next;
+        time = timer.at;
+        if (timer.interval) timer.at += timer.interval;
+        else timers.delete(id);
+        timer.callback();
+        await new Promise(setImmediate);
+      }
+      time = until;
+    }
+  };
+}
+
+test('manual Start drives native dictation before the watchdog and samples the stream', async () => {
+  const page = mockPage();
+  page.command('start');
+  await page.advanceBy(1000);
+  assert.equal(page.snapshot().state, 'recording');
+  assert.equal(page.snapshot().segmentIndex, 1);
+  assert.equal(page.counts().starts, 1);
+  assert.equal(page.resumeCount(), 1);
+  assert.ok(page.counts().samples > 0);
+  assert.equal(page.counts().cancellations, 0);
+  assert.equal(page.counts().sends, 0);
+});
+
+test('pending permission and Web Audio resume do not block native recording startup', async () => {
+  const page = mockPage({ waitForPermission: true, waitForAudioContext: true });
+  page.command('start');
+  await page.advanceBy(7000);
+  assert.deepEqual(page.counts(), { starts: 1, cancellations: 0, sends: 0, samples: 0 });
+  assert.equal(page.snapshot().micStarting, true);
+  assert.equal(page.snapshot().segmentIndex, 0);
+  assert.notEqual(page.snapshot().state, 'recording');
+
+  page.permission.resolve(page.stream);
+  await page.advanceBy(1000);
+  assert.equal(page.snapshot().state, 'recording');
+  assert.equal(page.snapshot().micReady, true);
+  assert.equal(page.snapshot().micStarting, false);
+  assert.equal(page.resumeCount(), 1);
+  assert.equal(page.counts().starts, 1);
+  assert.equal(page.counts().cancellations, 0);
+  assert.equal(page.counts().sends, 0);
+});
+
+test('native microphone permission rejection remains visible without entering recording', async () => {
+  const page = mockPage({ waitForPermission: true });
+  page.command('start');
+  await page.advanceBy(1000);
+  const error = new Error('Permission denied');
+  error.name = 'NotAllowedError';
+  page.permission.reject(error);
+  await page.advanceBy(1000);
+  assert.match(page.snapshot().micError, /麦克风权限/);
+  assert.equal(page.pageError(), error);
+  assert.equal(page.snapshot().micStarting, false);
+  assert.equal(page.snapshot().segmentIndex, 0);
+  assert.notEqual(page.snapshot().state, 'recording');
+  assert.deepEqual(page.counts(), { starts: 1, cancellations: 0, sends: 0, samples: 0 });
+});
+
+test('Stop leaves automation off when an outstanding microphone request completes', async () => {
+  const page = mockPage({ waitForPermission: true });
+  page.command('start');
+  await page.advanceBy(1000);
+  page.command('stop');
+  page.permission.resolve(page.stream);
+  await page.advanceBy(2000);
+  assert.equal(page.snapshot().running, false);
+  assert.equal(page.snapshot().state, 'off');
+  assert.equal(page.snapshot().segmentIndex, 0);
+  assert.deepEqual(page.counts(), { starts: 1, cancellations: 1, sends: 0, samples: 0 });
+});
+
+test('the first prompt may create a conversation and recording starts as soon as dictation is available', async () => {
+  const page = mockPage({ pathname: '/', sendPrompt: true });
+  page.command('start');
+  await page.advanceBy(2500);
+  assert.equal(page.counts().sends, 1);
+  assert.equal(page.counts().starts, 0);
+  assert.equal(page.snapshot().running, true);
+  assert.match(page.snapshot().url, /\/c\/prompt-created-chat$/);
+
+  page.enableDictation();
+  await page.advanceBy(350);
+  assert.equal(page.counts().starts, 1);
+  assert.equal(page.snapshot().state, 'recording');
+});
+
+test('manual navigation to a different conversation stops automation before acting on its composer', async () => {
+  const page = mockPage();
+  page.command('start');
+  await page.advanceBy(1000);
+  assert.equal(page.counts().starts, 1);
+
+  page.navigate('/c/other');
+  await page.advanceBy(2000);
+  assert.equal(page.snapshot().running, false);
+  assert.equal(page.counts().starts, 1);
+  assert.equal(page.counts().sends, 0);
+
+  page.command('start');
+  await page.advanceBy(1000);
+  assert.equal(page.snapshot().state, 'recording');
+  assert.equal(page.snapshot().segmentIndex, 1);
+  assert.equal(page.counts().starts, 2);
+});
+
+test('manual navigation from a blank chat to a saved conversation cancels the queued first prompt', async () => {
+  const page = mockPage({ pathname: '/', sendPrompt: true });
+  page.command('start');
+  await page.advanceBy(500);
+
+  page.navigate('/c/existing-chat');
+  await page.advanceBy(2500);
+  assert.equal(page.snapshot().running, false);
+  assert.deepEqual(page.counts(), { starts: 0, cancellations: 0, sends: 0, samples: 0 });
+});
+
+test('a first prompt waiting for its send button cannot submit in the destination', async () => {
+  const page = mockPage({ pathname: '/', sendPrompt: true });
+  page.disableSend();
+  page.command('start');
+  await page.advanceBy(1000);
+  assert.equal(page.counts().starts, 0);
+  page.navigate('/c/other-chat');
+  await page.advanceBy(7000);
+  assert.equal(page.snapshot().running, false);
+  assert.equal(page.counts().sends, 0);
+});
+
+test('opening a sidebar link or using history is distinct from the first prompt creating a conversation', async () => {
+  for (const move of [{ trustedLink: true }, { navigationType: 'traverse' }]) {
+    const page = mockPage({ pathname: '/', sendPrompt: true, promotePrompt: false, reportNavigation: true });
+    page.command('start');
+    await page.advanceBy(800);
+    assert.equal(page.counts().sends, 1);
+    page.navigate('/c/existing-chat', move);
+    page.enableDictation();
+    assert.equal(page.snapshot().running, false);
+    await page.advanceBy(3000);
+    assert.equal(page.counts().starts, 0);
+  }
+});
+
+test('automatic context-limit rollover still submits the first prompt and starts recording', async () => {
+  const page = mockPage({ sendPrompt: true, reportNavigation: true });
+  page.limitReached();
+  page.command('start');
+  await page.advanceBy(6000);
+  assert.match(page.snapshot().url, /\/c\/prompt-created-chat$/);
+  assert.equal(page.snapshot().running, true);
+  assert.equal(page.counts().sends, 1);
+  assert.equal(page.counts().starts, 1);
+  page.enableDictation();
+  await page.advanceBy(400);
+  assert.equal(page.snapshot().state, 'recording');
+  assert.equal(page.snapshot().segmentIndex, 1);
+  assert.equal(page.counts().starts, 2);
+});
+
+test('clearing the destination composer cannot confirm a send from the previous conversation', async () => {
+  const page = mockPage();
+  page.command('start');
+  await page.advanceBy(1000);
+  page.finishTurn();
+  await page.advanceBy(300);
+  assert.equal(page.snapshot().state, 'finalizing');
+  assert.equal(page.counts().sends, 1);
+  page.navigate('/c/destination');
+  await page.advanceBy(1500);
+  assert.equal(page.snapshot().running, false);
+  assert.equal(page.snapshot().sentCount, 0);
+  assert.equal(page.counts().sends, 1);
+});
+
+test('an outstanding microphone request stays with the conversation which opened it', async () => {
+  const page = mockPage({ waitForPermission: true });
+  page.command('start');
+  await page.advanceBy(1000);
+  assert.equal(page.snapshot().micStarting, true);
+
+  page.navigate('/c/other');
+  page.command('start');
+  await page.advanceBy(1000);
+  assert.equal(page.snapshot().state, 'recording');
+  assert.equal(page.counts().starts, 2);
+  assert.equal(page.resumeCount(), 1);
+
+  page.permission.resolve(page.stream);
+  await page.advanceBy(1000);
+  assert.equal(page.snapshot().segmentIndex, 1);
+  assert.equal(page.resumeCount(), 1);
+});
+
+test('query and hash updates inside one conversation keep the current segment', async () => {
+  const page = mockPage();
+  page.command('start');
+  await page.advanceBy(1000);
+  page.navigate('?model=test#selected', { keepComposer: true });
+  await page.advanceBy(1000);
+  assert.equal(page.snapshot().running, true);
+  assert.equal(page.snapshot().segmentIndex, 1);
+  assert.equal(page.counts().starts, 1);
+});
+
+test('page startup still respects the explicit automatic-start preference', async () => {
+  for (const optIn of [false, true]) {
+    const page = mockPage();
+    page.command('config', { autoStart: true, autoStartPreferenceSet: optIn });
+    await page.advanceBy(6000);
+    assert.equal(page.snapshot().running, optIn);
+    assert.equal(page.counts().starts, Number(optIn));
+  }
+});
+
+test('a manual stop or a route change during initialization suppresses page startup', async () => {
+  for (const move of [
+    (page) => { page.command('start'); page.command('stop'); },
+    (page) => page.navigate('/c/other')
+  ]) {
+    const page = mockPage();
+    page.command('config', { autoStart: true, autoStartPreferenceSet: true });
+    move(page);
+    await page.advanceBy(6000);
+    assert.equal(page.snapshot().running, false);
+    assert.equal(page.counts().starts, 0);
+  }
+});
+
+
+test('ChatGPT resolves its own temporary conversation ID without stopping dictation', async () => {
+  const id = 'f7abcd11-cbab-4e66-8ae6-934aa9ababe0';
+  const page = mockPage({
+    pathname: '/', sendPrompt: true, reportNavigation: true,
+    promotePrompt: '/c/local-chatgpt%3A' + id
+  });
+  page.command('start');
+  await page.advanceBy(2500);
+  assert.equal(page.counts().sends, 1);
+  page.navigate('/c/' + id, { keepComposer: true, navigationType: 'replace' });
+  page.enableDictation();
+  await page.advanceBy(350);
+  assert.equal(page.snapshot().state, 'recording');
+  assert.equal(page.counts().starts, 1);
+});
+
+test('a history entry opened from a temporary chat stops automation', async () => {
+  const id = 'f7abcd11-cbab-4e66-8ae6-934aa9ababe0';
+  const page = mockPage({
+    pathname: '/', sendPrompt: true, reportNavigation: true,
+    promotePrompt: '/c/local-chatgpt%3A' + id
+  });
+  page.command('start');
+  await page.advanceBy(2500);
+  page.navigate('/c/' + id, { keepComposer: true, navigationType: 'traverse' });
+  page.enableDictation();
+  await page.advanceBy(350);
+  assert.equal(page.snapshot().running, false);
+  assert.equal(page.counts().starts, 0);
+});
+
+test('background tabs cannot claim automatic recording on load', async () => {
+  const page = mockPage({ startsHidden: true });
+  page.command('config', { autoStart: true, autoStartPreferenceSet: true });
+  await page.advanceBy(6000);
+  assert.equal(page.counts().starts, 0);
+});
+
+
+test('ChatGPT uses the visible microphone when a hidden duplicate comes first', async () => {
+  const page = mockPage({ duplicateHiddenMic: true });
+  page.command('start');
+  await page.advanceBy(1000);
+  assert.equal(page.snapshot().state, 'recording');
+  assert.equal(page.counts().starts, 1);
+});

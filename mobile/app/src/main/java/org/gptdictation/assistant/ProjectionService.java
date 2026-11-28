@@ -3,6 +3,7 @@ package org.gptdictation.assistant;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
@@ -18,6 +19,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.Display;
@@ -42,9 +44,8 @@ import java.nio.ByteBuffer;
  *       system throws {@link IllegalStateException}.</li>
  *   <li>One MediaProjection token allows exactly ONE VirtualDisplay, so the display is
  *       created once at startup and never rebuilt per capture.</li>
- *   <li>A projection {@code onStop} may race the startup sequence. A sticky {@code stopping}
- *       flag makes the late "running = true" impossible, and the frame holder is cleared so
- *       the consumer sees {@link ProjectionCapture#isHealthy()} false and falls back.</li>
+ *   <li>The projection lifecycle callback runs on the main thread alongside service start
+ *       and teardown. Frames arriving from a stopped projection are discarded.</li>
  * </ul>
  *
  * <p>Memory: the ImageReader frame is copied into one reusable {@code byte[]} (the previous
@@ -57,6 +58,7 @@ public final class ProjectionService extends Service {
     private static final String TAG = "ProjectionService";
     private static final String CHANNEL = "projection_capture";
     private static final int NOTIFICATION_ID = 42;
+    private static final String ACTION_STOP = "org.gptdictation.assistant.STOP_PROJECTION";
 
     public static final String EXTRA_RESULT_CODE = "resultCode";
     public static final String EXTRA_RESULT_DATA = "resultData";
@@ -67,17 +69,12 @@ public final class ProjectionService extends Service {
     private MediaProjection projection;
     private VirtualDisplay display;
     private ImageReader reader;
-    private HandlerThread captureThread;
     private HandlerThread imageThread;
+    private MediaProjection.Callback projectionCallback;
+    private long captureSession;
 
     /** True between a successful start and onDestroy; read by {@link #isRunning()}. */
     private static volatile boolean running;
-
-    /**
-     * Set by a projection {@code onStop} or by a failed start. The startup sequence checks it
-     * after every step so a late callback cannot resurrect a dead session.
-     */
-    private volatile boolean stopping;
 
     /** Reused raw frame buffer; the previous one comes back from publishRaw. */
     private byte[] frameBuffer;
@@ -87,6 +84,11 @@ public final class ProjectionService extends Service {
         return running;
     }
 
+    /** Stops an existing sharing service without creating one when already idle. */
+    public static void stop(Context context) {
+        context.stopService(new Intent(context, ProjectionService.class));
+    }
+
     @Override public void onCreate() {
         super.onCreate();
         createChannel();
@@ -94,6 +96,10 @@ public final class ProjectionService extends Service {
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null) { stopSelf(); return START_NOT_STICKY; }
+        if (ACTION_STOP.equals(intent.getAction())) {
+            endCapture();
+            return START_NOT_STICKY;
+        }
         // One MediaProjection token allows exactly ONE VirtualDisplay; a second start
         // (button pressed again) must not try to build another one.
         if (projection != null) return START_NOT_STICKY;
@@ -118,50 +124,39 @@ public final class ProjectionService extends Service {
         if (token == null) { stopSelf(); return START_NOT_STICKY; }
         projection = token;
 
-        captureThread = new HandlerThread("projection-capture");
-        captureThread.start();
-        Handler captureHandler = new Handler(captureThread.getLooper());
+        Handler captureHandler = new Handler(Looper.getMainLooper());
 
         // Android 14+ rejects createVirtualDisplay unless a callback was registered first.
         try {
-            projection.registerCallback(new MediaProjection.Callback() {
+            projectionCallback = new MediaProjection.Callback() {
                 @Override public void onStop() {
-                    // Runs on the capture thread. Never let this throw: an exception here
-                    // would kill the looper and leave the app believing the mirror is alive.
-                    try {
-                        Log.i(TAG, "projection stopped by the system");
-                        stopping = true;
-                        running = false;
-                        ProjectionCapture.clear();
-                        stopSelf();
-                    } catch (RuntimeException ex) {
-                        Log.e(TAG, "projection onStop failed", ex);
-                    }
+                    if (projectionCallback != this) return;
+                    Log.i(TAG, "projection stopped by the system");
+                    endCapture();
                 }
-            }, captureHandler);
+            };
+            projection.registerCallback(projectionCallback, captureHandler);
         } catch (RuntimeException ex) {
             Log.e(TAG, "registerCallback failed", ex);
-            failStart();
+            endCapture();
             return START_NOT_STICKY;
         }
 
-        WindowManager window = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
-        Display current = window.getDefaultDisplay();
-        android.util.DisplayMetrics metrics = new android.util.DisplayMetrics();
-        current.getRealMetrics(metrics);
-        int width = Math.max(1, Math.round(metrics.widthPixels * SCALE));
-        int height = Math.max(1, Math.round(metrics.heightPixels * SCALE));
-
-        // Start the 3 s health clock at the moment we begin building the display, not after
-        // the first frame: a producer that never delivers must be detected from here.
-        ProjectionCapture.setRunning(true);
-
         try {
+            WindowManager window = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+            Display current = window.getDefaultDisplay();
+            android.util.DisplayMetrics metrics = new android.util.DisplayMetrics();
+            current.getRealMetrics(metrics);
+            int width = Math.max(1, Math.round(metrics.widthPixels * SCALE));
+            int height = Math.max(1, Math.round(metrics.heightPixels * SCALE));
             reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3);
             imageThread = new HandlerThread("projection-image");
             imageThread.start();
             Handler imageHandler = new Handler(imageThread.getLooper());
-            reader.setOnImageAvailableListener(this::onImageAvailable, imageHandler);
+            // Start the health clock before requesting the display's first frame.
+            long session = ProjectionCapture.startSession();
+            captureSession = session;
+            reader.setOnImageAvailableListener(source -> onImageAvailable(source, session), imageHandler);
 
             display = projection.createVirtualDisplay("dictation-projection",
                     width, height, metrics.densityDpi,
@@ -169,17 +164,12 @@ public final class ProjectionService extends Service {
                     reader.getSurface(), null, captureHandler);
             if (display == null) {
                 Log.e(TAG, "createVirtualDisplay returned null");
-                failStart();
+                endCapture();
                 return START_NOT_STICKY;
             }
         } catch (RuntimeException ex) {
             Log.e(TAG, "createVirtualDisplay failed", ex);
-            failStart();
-            return START_NOT_STICKY;
-        }
-        if (stopping) {
-            // onStop fired while we were building; do not advertise a dead mirror.
-            failStart();
+            endCapture();
             return START_NOT_STICKY;
         }
         running = true;
@@ -209,9 +199,10 @@ public final class ProjectionService extends Service {
      * <p>Every step is wrapped: an exception must never escape into the image looper, which
      * would silently stop all future frames (and look exactly like "the bubble froze").
      */
-    private void onImageAvailable(ImageReader source) {
+    private void onImageAvailable(ImageReader source, long session) {
         Image image = null;
         try {
+            if (ProjectionCapture.activeSession() != session) return;
             image = source.acquireLatestImage();
             if (image == null) return;
             int width = image.getWidth();
@@ -236,7 +227,7 @@ public final class ProjectionService extends Service {
             buffer.get(next, 0, size);
 
             long stamp = SystemClock.elapsedRealtime();
-            byte[] released = ProjectionCapture.publishRaw(next, width, height,
+            byte[] released = ProjectionCapture.publishRaw(session, next, width, height,
                     rowStride, pixelStride, stamp);
             if (released != null && released.length >= size && released != next) {
                 frameBuffer = released;
@@ -254,20 +245,27 @@ public final class ProjectionService extends Service {
         }
     }
 
-    /** Tear down a half-started service and make sure no stale "running" state survives. */
-    private void failStart() {
-        stopping = true;
+    private void endCapture() {
         running = false;
-        ProjectionCapture.clear();
+        ProjectionCapture.clear(captureSession);
         stopSelf();
     }
 
     private boolean startCaptureForeground() {
         try {
+            PendingIntent stop = PendingIntent.getService(this, 0,
+                    new Intent(this, ProjectionService.class).setAction(ACTION_STOP),
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            PendingIntent open = PendingIntent.getActivity(this, 0,
+                    new Intent(this, MainActivity.class),
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
             Notification notification = new Notification.Builder(this, CHANNEL)
                     .setSmallIcon(android.R.drawable.ic_menu_camera)
                     .setContentTitle("高速取帧已开启")
                     .setContentText("正在为听写助手提供屏幕帧")
+                    .setContentIntent(open)
+                    .addAction(new Notification.Action.Builder(null,
+                            getString(R.string.btn_projection_stop), stop).build())
                     .setOngoing(true)
                     .build();
             if (Build.VERSION.SDK_INT >= 29) {
@@ -298,9 +296,8 @@ public final class ProjectionService extends Service {
     }
 
     @Override public void onDestroy() {
-        stopping = true;
         running = false;
-        ProjectionCapture.clear();
+        ProjectionCapture.clear(captureSession);
         if (display != null) {
             try { display.release(); } catch (RuntimeException ignored) { }
             display = null;
@@ -311,11 +308,15 @@ public final class ProjectionService extends Service {
             reader = null;
         }
         if (projection != null) {
+            if (projectionCallback != null) {
+                try { projection.unregisterCallback(projectionCallback); } catch (RuntimeException ignored) { }
+                projectionCallback = null;
+            }
             try { projection.stop(); } catch (RuntimeException ignored) { }
             projection = null;
         }
         if (imageThread != null) { imageThread.quitSafely(); imageThread = null; }
-        if (captureThread != null) { captureThread.quitSafely(); captureThread = null; }
+        stopForeground(STOP_FOREGROUND_REMOVE);
         super.onDestroy();
     }
 

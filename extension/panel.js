@@ -13,6 +13,8 @@
   if (window.__gadPanel) return;
   window.__gadPanel = true;
 
+  const isGemini = location.hostname === 'gemini.google.com';
+  const promptSetting = isGemini ? 'geminiSessionPrompt' : 'newSessionPrompt';
   const ISOLATED = typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.id;
 
   /* ----------------------------- 参数存取 ----------------------------- */
@@ -218,7 +220,7 @@
           saveId: id,
           attempts: Number(raw.attempts) || 0,
           nextAt: Number(raw.nextAt) || 0,
-          blocked: raw.blocked === true,
+          blocked: raw.blocked === true && !/未配置.*(?:根目录|保存目录)|尚未选择.*(?:目录|文件夹)|(?:根目录|保存目录).*未配置/.test(String(raw.lastError || '')),
           lastError: String(raw.lastError || ''),
           updatedAt: Number(raw.updatedAt) || Number(raw.queuedAt) || 0
         };
@@ -339,7 +341,8 @@
 
   async function pumpSaveQueue() {
     if (!ISOLATED || !saveQueueLoaded || savePumpBusy || !saveOutbox.length) return;
-    const job = saveOutbox.find((item) => !item.blocked);
+    const job = saveOutbox.filter((item) => !item.blocked)
+      .reduce((best, item) => !best || Number(item.nextAt || 0) < Number(best.nextAt || 0) ? item : best, null);
     if (!job) { render(); return; }
     const waitMs = Math.max(0, Number(job.nextAt) - Date.now());
     if (waitMs > 0) { setTimeout(pumpSaveQueue, Math.min(waitMs, SAVE_RETRY_MAX_MS)); return; }
@@ -504,23 +507,24 @@
     .log.ok .m { color: #3ddc84; } .log.warn .m { color: #ffb020; } .log.error .m { color: #ff5d5d; }
     .arcRange { display: flex; align-items: center; gap: 6px; font-size: 11.5px; }
     .arcRange input[type=date] {
-      all: unset; flex: 1 1 0; min-width: 0; padding: 3px 6px; border-radius: 6px;
+      flex: 1 1 0; min-width: 0; padding: 3px 6px; border-radius: 6px; color-scheme: dark;
       background: #0e1116; border: 1px solid #2b3140; color: #e8ebf0; font-size: 11.5px;
     }
     .arcRangeLabel { color: #97a0b0; white-space: nowrap; }
     .arcList { max-height: 190px; overflow: auto; display: flex; flex-direction: column; gap: 3px; }
-    .arcRow { display: flex; align-items: flex-start; gap: 7px; padding: 4px 3px; border-bottom: 1px dashed #232833; }
+    .arcRow { display: flex; align-items: flex-start; gap: 7px; padding: 6px 4px; border-bottom: 1px solid #2b3140; }
     .arcRow:last-child { border-bottom: 0; }
-    .arcRow input[type=checkbox] { all: unset; width: 13px; height: 13px; margin-top: 2px; border: 1px solid #3a4356; border-radius: 3px; background: #0e1116; cursor: pointer; flex: none; }
-    .arcRow input[type=checkbox]:checked { background: #1d4ed8; border-color: #1d4ed8; }
+    .arcRow input[type=checkbox], .arcOptions input[type=checkbox] {
+      width: 15px; height: 15px; margin: 0; accent-color: #4f8cff; cursor: pointer; flex: none;
+    }
+    .arcRow input[type=checkbox] { margin-top: 1px; }
     .arcMain { min-width: 0; flex: 1 1 auto; }
-    .arcTitle { font-size: 12px; color: #e8ebf0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .arcMeta { font-size: 10.5px; color: #7d8698; margin-top: 1px; }
-    .arcBadge { display: inline-block; font-size: 9.5px; color: #8b93a3; border: 1px solid #2b3140; border-radius: 4px; padding: 0 3px; margin-top: 2px; }
-    .arcOptions { display: flex; align-items: center; gap: 5px; font-size: 11px; color: #97a0b0; flex-wrap: wrap; }
-    .arcOptions input[type=checkbox] { all: unset; width: 13px; height: 13px; border: 1px solid #3a4356; border-radius: 3px; background: #0e1116; cursor: pointer; }
-    .arcOptions input[type=checkbox]:checked { background: #1d4ed8; border-color: #1d4ed8; }
-    .arcCheck { margin-right: 6px; }
+    .arcTitle { display: block; font-size: 12px; color: #e8ebf0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .arcMeta { display: block; font-size: 11px; color: #a5aec0; margin-top: 2px; }
+    .arcMain label { display: block; cursor: pointer; }
+    .arcMain a { display: inline-block; color: #91baff; }
+    .arcOptions { display: flex; align-items: center; gap: 5px 10px; font-size: 11px; color: #a5aec0; flex-wrap: wrap; }
+    .arcCheck { display: inline-flex; align-items: center; gap: 5px; }
       `;
 
   function el(tag, cls, text) {
@@ -570,6 +574,9 @@
   const btnStart = el('button', 'primary', '开始');
   const btnStop = el('button', '', '停止');
   rowActions.append(btnStart, btnStop);
+  const btnSharedAudio = el('button', '', '共享电脑音频');
+  const sharedAudioStatus = el('div', 'hint');
+  if (isGemini) rowActions.append(btnSharedAudio);
 
   const setupRow = el('div', 'sec');
   const setupTitle = el('div', 'stateRow');
@@ -786,7 +793,7 @@
     btnRetryBlocked,
     btnClearBlocked,
     retryCourseRow,
-    field('归档 GPT 回答', chkSave),
+    field(isGemini ? '归档 Gemini 回答' : '归档 GPT 回答', chkSave),
     el('div', 'hint', '落盘位置按 ① → ② → ③ 选一遍就行：'),
     rootRow,
     subDirRow,
@@ -841,7 +848,7 @@
   const secArchive = archiveSection ? archiveSection.section : el('div', 'sec', '归档模块未加载');
 
   body.append(
-    setupRow, rowActions, meterWrap, grid, why,
+    setupRow, rowActions, ...(isGemini ? [sharedAudioStatus] : []), meterWrap, grid, why,
     secPolicy, secNoise, secSave, secArchive, secAuto,
     adv,
     el('div', 'hint', '分段记录'), segsBox,
@@ -957,11 +964,27 @@
 
   function render() {
     const st = status || {};
-    dot.className = 'dot ' + (st.state || 'off');
-    stateText.textContent = st.stateLabel || '—';
-    btnStart.disabled = !!st.running;
+    const waitingToRecord = st.running && (st.state === 'idle' || st.state === 'waiting');
+    const micError = waitingToRecord ? st.micError : '';
+    const micStarting = waitingToRecord && st.micStarting;
+    const micStatus = micError || (micStarting ? '正在等待麦克风，请留意浏览器的权限提示。' : '');
+    dot.className = 'dot ' + (micError ? 'error' : st.state || 'off');
+    stateText.textContent = micError ? '麦克风异常' : micStarting ? '等待麦克风' : st.stateLabel || '—';
+    stateText.title = micStatus;
+    btnStart.disabled = !!st.running || !!st.sharedAudio?.selecting;
     btnStop.disabled = !st.running;
+    btnMiniToggle.disabled = !!st.sharedAudio?.selecting;
     btnMiniToggle.textContent = st.running ? '停止' : '开始';
+    if (isGemini) {
+      const audio = st.sharedAudio;
+      btnSharedAudio.disabled = !audio || !!st.running || !!audio.selecting;
+      btnSharedAudio.textContent = audio?.shared ? '取消音频共享' : '共享电脑音频';
+      sharedAudioStatus.textContent = audio?.message || (audio?.selecting
+        ? '请在浏览器弹窗中勾选共享音频。桌面游戏选择整个屏幕，网页视频可以单独选标签页。'
+        : audio?.shared
+          ? (audio.surface === 'browser' ? '已共享所选标签页的声音' : '已共享电脑播放的声音') + '。点「开始」录音。'
+          : '当前音源为麦克风。录游戏或电脑里播放的声音，请先共享电脑音频。');
+    }
 
     const rms = st.rms || 0;
     const thr = st.threshold || 0.012;
@@ -1053,6 +1076,7 @@
     cells.count.textContent = (st.sentCount || 0) + ' 段';
 
     const bits = [];
+    if (micStatus) bits.push(micStatus);
     if (st.state === 'recording') {
       bits.push('再录 ' + fmt(Math.max(0, maxMs - (st.segMs || 0))) + ' 到兜底上限');
       if (st.lastReason) bits.push('上一段：' + st.lastReason);
@@ -1198,6 +1222,10 @@
 
   btnStart.onclick = () => send('start');
   btnStop.onclick = () => send('stop');
+  btnSharedAudio.onclick = () => {
+    if (status?.sharedAudio?.shared) send('releaseSharedAudio');
+    else window.dispatchEvent(new Event('gad:choose-gemini-audio'));
+  };
   btnMiniToggle.onclick = () => send(status && status.running ? 'stop' : 'start');
   btnMini.onclick = () => { settings.mini = !settings.mini; root.classList.toggle('mini', settings.mini); saveSettings(); keepClearSoon(); };
   btnClose.onclick = () => { settings.showPanel = false; host.style.display = 'none'; saveSettings(); };
@@ -1404,14 +1432,19 @@
       '4. 专业术语保留原文注释。当前句子的意思或结论优先，分段清楚。\n' +
       '5. 默认只输出转录、翻译或忠实整理结果；只有在明确要求时才总结、扩写、生成文件或使用写作块。';
   }
+  function effectivePrompt() {
+    return settings[promptSetting] ?? (isGemini
+      ? window.__gadGeminiSessionPrompt(settings.language)
+      : DEFAULTS.newSessionPrompt);
+  }
   function refreshPrompt() {
     if (!promptBox) return;
     // 用户正在编辑时不要覆盖输入（shadow DOM 里要问 shadow root 的 activeElement）
     const rootNode = promptBox.getRootNode ? promptBox.getRootNode() : document;
     if (rootNode && rootNode.activeElement === promptBox) return;
-    promptBox.value = String(settings.newSessionPrompt == null ? '' : settings.newSessionPrompt);
+    promptBox.value = effectivePrompt();
   }
-  langSel.onchange = () => { settings.language = langSel.value; saveSettings(); };
+  langSel.onchange = () => { settings.language = langSel.value; pushConfig(); };
   function applyUiLanguage() {
     const lang = settings.uiLanguage || 'zh-CN';
     const t = lang === 'de-DE'
@@ -1426,8 +1459,19 @@
     btnFindRoots.textContent = t.find;
     btnUseLegacyRoot.textContent = t.use;
     btnCopyPrompt.textContent = t.copy;
-    btnOpenChat.textContent = t.open;
-    guide.textContent = t.guide;
+    btnOpenChat.textContent = isGemini ? t.open.replaceAll('GPT', 'Gemini') : t.open;
+    if (isGemini) {
+      btnCopyPrompt.textContent = { 'de-DE': 'Gemini-Regeln kopieren', 'en-US': 'Copy Gemini instructions' }[lang] || '复制 Gemini 首条规则';
+      promptHint.textContent = { 'de-DE': 'Regeln für neue Gemini-Chats', 'en-US': 'Instructions sent to each new Gemini chat' }[lang] || '每个 Gemini 新会话发送完整处理规则，可单独编辑。';
+    }
+    const sharedGuide = {
+      'de-DE': '6. Für PC-Ton die Systemaudio-Freigabe öffnen, den ganzen Bildschirm wählen, die Audiofreigabe einschalten und danach auf Start klicken.',
+      'en-US': '6. To record PC audio, open audio sharing, choose the entire screen, enable system audio, then select Start.',
+      'zh-CN': '6. 录电脑播放的声音时，先点「共享电脑音频」，选整个屏幕并勾选共享音频，再点「开始」。'
+    };
+    guide.textContent = isGemini
+      ? t.guide.replaceAll('ChatGPT', 'Gemini').replaceAll('GPT', 'Gemini') + '\n' + (sharedGuide[lang] || sharedGuide['zh-CN'])
+      : t.guide;
     guideToggle.textContent = settings.guideOpen === false ? t.guideToggleClosed : t.guideToggleOpen;
     langLabel.textContent = t.target;
     uiLabel.textContent = t.ui;
@@ -1445,22 +1489,22 @@
     catch { promptBox.select(); saveStatus.textContent = '自动复制失败，请手动复制文本框内容'; }
   };
   btnInjectPrompt.onclick = () => {
-    const text = String(settings.newSessionPrompt == null ? '' : settings.newSessionPrompt).trim();
+    const text = effectivePrompt().trim();
     if (!text) { saveStatus.textContent = '提示词为空，没有可注入的内容'; return; }
     send('injectPromptNow', {});
     saveStatus.textContent = '已请求把提示词发到当前会话';
   };
   btnResetPrompt.onclick = () => {
-    settings.newSessionPrompt = DEFAULTS.newSessionPrompt;
-    promptBox.value = settings.newSessionPrompt;
+    settings[promptSetting] = isGemini ? null : DEFAULTS.newSessionPrompt;
+    promptBox.value = effectivePrompt();
     saveSettings();
     pushConfig();
     saveStatus.textContent = '提示词已恢复为默认文案';
   };
   promptBox.onchange = () => {
     // trim：粘贴时带进来的换行/空格不该留在设置里
-    settings.newSessionPrompt = promptBox.value.trim();
-    promptBox.value = settings.newSessionPrompt;
+    settings[promptSetting] = promptBox.value.trim();
+    promptBox.value = settings[promptSetting];
     saveSettings();
     pushConfig();
   };
@@ -1485,8 +1529,8 @@
     send('autoInject', { enabled: chkAutoInject.checked });
   };
   btnOpenChat.onclick = () => {
-    if (ISOLATED) chrome.runtime.sendMessage({ type: 'openChatgptNew' });
-    else window.open('https://chatgpt.com/', '_blank', 'noopener');
+    if (ISOLATED) chrome.runtime.sendMessage({ type: 'openChatgptNew', provider: isGemini ? 'gemini' : 'chatgpt' });
+    else window.open(isGemini ? 'https://gemini.google.com/app' : 'https://chatgpt.com/', '_blank', 'noopener');
   };
 
   /* —— 分类与偏置 —— */

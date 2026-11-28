@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="accessibility_description">在前台 ChatGPT 的中文界面中按设定时长提交录音并续录；界面不明时暂停。</string>
+    <string name="accessibility_description">在选定的 ChatGPT 或 Gemini 应用中自动分段听写，界面不明时暂停。</string>
 
     <!-- Screen chrome -->
     <string name="app_name">听写助手</string>
-    <string name="app_tagline">ChatGPT 连续录音助手 · 无障碍服务</string>
+    <string name="app_tagline">ChatGPT / Gemini 连续听写</string>
     <string name="section_status">运行状态</string>
     <string name="section_recording">录音设置</string>
     <string name="section_advanced">高级</string>
@@ -20,10 +20,24 @@
     <string name="state_waiting">等待中</string>
     <string name="state_paused">暂停中</string>
     <string name="service_off_hint">在系统设置中启用「听写助手」后，悬浮钮才会出现。</string>
-    <string name="service_on_hint">服务已连接。保持 ChatGPT 前台和亮屏即可开始。</string>
+    <string name="service_on_hint">进入 %1$s 后，可用悬浮钮暂停或继续听写。</string>
     <string name="open_accessibility">打开无障碍设置</string>
-    <string name="btn_start">开始并打开 ChatGPT</string>
+    <string name="btn_start">打开 %1$s</string>
     <string name="btn_pause">停止助手</string>
+    <string name="provider_title">听写应用</string>
+    <string name="provider_selected">听写应用 · %1$s</string>
+    <string name="provider_missing">请先安装并登录 %1$s。</string>
+    <string name="provider_launch_failed">无法打开 %1$s，请手动打开确认。</string>
+    <string name="gemini_language_title">Gemini 翻译语言</string>
+    <string name="gemini_language_selected">Gemini 翻译语言 · %1$s</string>
+    <string name="btn_projection">授权截屏（可选）</string>
+    <string name="btn_projection_stop">停止屏幕共享</string>
+    <string name="projection_hint">确认系统授权后回到本页，再打开所选听写应用。用完可在本页或通知中停止屏幕共享；停止助手也会结束共享。</string>
+    <string name="projection_off">高速取帧未开启，使用无障碍截图。</string>
+    <string name="projection_on">高速取帧运行中：%1$s</string>
+    <string name="projection_declined">未授权截屏，继续使用无障碍截图。</string>
+    <string name="projection_unavailable">高速取帧无法启动，继续使用无障碍截图。</string>
+    <string name="projection_requested">已提交截屏授权。高速取帧尚未就绪时使用无障碍截图。</string>
 
     <!-- Recording settings -->
     <string name="label_max_seconds">每条消息最长秒数</string>
@@ -44,7 +58,7 @@
 
     <!-- Advanced -->
     <string name="label_mic_probe">麦克风测试</string>
-    <string name="desc_mic_probe">手动测一次本应用能否收到声音，测完立即释放麦克风。它只反映本应用自己，不证明 ChatGPT 同时在录音。</string>
+    <string name="desc_mic_probe">测试听写助手能否收到声音，测完立即释放麦克风。请在对应应用内核对实际听写效果。</string>
     <string name="btn_probe">测一次麦克风</string>
     <string name="probe_running">正在测试麦克风…</string>
     <string name="probe_permission_denied">未授予麦克风权限；不影响波形方式</string>

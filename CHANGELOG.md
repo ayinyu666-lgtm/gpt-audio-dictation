@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.0
+
+- Added Gemini web dictation with editable conversation instructions and references to Canvas in Markdown archives.
+- Added optional Windows system or tab audio sharing for Gemini web dictation.
+- Added native Gemini support to the Android assistant. It sends setup instructions in a new chat, records, submits at the configured duration, and starts the next segment.
+- Restricted Android overlay and status notifications to active use. Stopping the assistant also stops screen sharing.
+- Fixed ChatGPT recording startup across new-chat redirects and made local archive writes recover after the writer is restarted.
+
 ## 1.4.0 - 2026-11-16
 
 - Added the Android dictation assistant source, host tests, and an installable APK.

@@ -410,7 +410,6 @@
    */
   function renderLegacyMarkdown(record, conversation, opts) {
     const options = opts || {};
-    void options;
     const conv = conversation || {};
     const messages = Array.isArray(conv.messages) ? conv.messages : [];
     // 旧格式的「开始时间」是 HH:MM:SS；record.time 可能只到分钟，也可能已带秒（从旧文件解析回来时）
@@ -429,6 +428,9 @@
     lines.push('- 开始时间：' + clock(when));
     if (record && record.href) lines.push('- 会话：' + record.href);
     lines.push('- 来源：GPT Audio Dictation（ChatGPT 网页音频转录与本地归档）');
+    if (options.assessment && options.assessment.level !== 'full') {
+      lines.push('- 完整性：内容不完整（' + (LEVEL_LABEL[options.assessment.level] || options.assessment.level) + '）');
+    }
     lines.push('');
     lines.push('---');
     lines.push('');
@@ -477,23 +479,30 @@
     const list = Array.isArray(entries) ? entries : [];
     for (const entry of list) {
       const name = typeof entry === 'string' ? entry : (entry && (entry.name || entry.fileName)) || '';
-      if (/^\d{4}-\d{2}-\d{2} 周[日一二三四五六] \d{2}-\d{2}\.md$/.test(String(name))) return true;
+      if (/^\d{4}-\d{2}-\d{2} 周[日一二三四五六] \d{2}-\d{2}(?: \(\d+\))?\.md$/i.test(String(name))) return true;
     }
     return false;
   }
 
   /**
-   * 从已有归档文本里收集会话 id（旧格式 `- 会话：<url>` 行）。
+   * 从已选目录的归档元数据或旧版归档文件头里收集会话 ID。
    * 用于去重：同一个会话重跑时不应再写一份。
    */
   function collectExistingConversationIds(entries) {
     const ids = new Set();
     for (const entry of Array.isArray(entries) ? entries : []) {
+      if (entry && typeof entry.conversationId === 'string' && /^[A-Za-z0-9_-]+$/.test(entry.conversationId)) {
+        ids.add(entry.conversationId);
+        continue;
+      }
       const text = typeof entry === 'string' ? entry : (entry && (entry.text || entry.content)) || '';
       if (!text) continue;
-      const re = /^- 会话：\s*(https:\/\/chatgpt\.com\/c\/[A-Za-z0-9_-]+)\s*$/gm;
+      const header = text.split(/^---[ \t]*\r?$/m, 1)[0];
+      const id = /^- 会话 ID：[ \t]*([A-Za-z0-9_-]+)[ \t]*\r?$/m.exec(header)?.[1];
+      if (id) ids.add(id);
+      const re = /^- 会话：[ \t]*(https:\/\/(?:chatgpt\.com|chat\.openai\.com)\/c\/[A-Za-z0-9_-]+\/?(?:[?#][^\s]*)?)[ \t]*\r?$/gm;
       let m;
-      while ((m = re.exec(text))) {
+      while ((m = re.exec(header))) {
         const id = conversationId(m[1]);
         if (id) ids.add(id);
       }
@@ -1144,16 +1153,59 @@
     }, 3000);
   }
 
+  function archiveWriterRequest(action, payload = {}) {
+    return new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage({ type: 'archiveWriter', action, payload }, (response) => {
+          const error = chrome.runtime.lastError;
+          if (error || !response) {
+            resolve({ ok: false, error: '无法连接扩展后台，请重新加载扩展和页面' });
+          } else if (response.status === 404) {
+            resolve({ ok: false, error: '本地落盘服务需要更新。请启动新版 writer\\start-writer.bat' });
+          } else {
+            resolve(response);
+          }
+        });
+      } catch {
+        resolve({ ok: false, error: '请在扩展浮动面板中使用会话归档' });
+      }
+    });
+  }
+
+  async function chooseArchiveFolderInWriter() {
+    let picked = await archiveWriterRequest('chooseFolder');
+    while (picked.pending) {
+      await sleep(500);
+      picked = await archiveWriterRequest('chooseFolder', { ticket: picked.ticket });
+    }
+    return picked;
+  }
+
+  async function saveArchiveToFolder(files, target, onProgress) {
+    const result = { files: [], skipped: [], errors: [], folderExpired: false };
+    for (let index = 0; index < files.length; index += 1) {
+      const file = files[index];
+      if (typeof onProgress === 'function') onProgress({ index: index + 1, total: files.length, name: file.name });
+      const response = await archiveWriterRequest('writeFile', {
+        token: target.token,
+        file: { name: file.name, text: file.text }
+      });
+      if (response.ok) {
+        if (response.duplicate) result.skipped.push(file.record);
+        else result.files.push({ file, name: response.file || file.name });
+      } else if (response.code === 'archive_folder_expired') {
+        result.folderExpired = true;
+        result.errors.push(...files.slice(index).map((pending) => ({ record: pending.record, message: response.error })));
+        break;
+      } else {
+        result.errors.push({ record: file.record, message: response.error || '本地落盘服务没有确认写入' });
+      }
+    }
+    return result;
+  }
+
   /**
-   * 保存文件列表。
-   *
-   * 架构决定（按项目负责人指示）：目录选择器在 content script 里可能被页面策略拦截，
-   * 所以一律交给扩展自己的上下文执行：
-   *   主路径：chrome.runtime.sendMessage → background.js → chrome.downloads.download()
-   *           写到「下载目录/课程归档/<归档日期>/<文件>.md」，用 conflictAction:'uniquify' 防覆盖。
-   *   兜底：扩展上下文不可用时，把整批打成一个 ZIP，用页面内 <a download> 触发下载。
-   *
-   * files: [{name, text}]
+   * 旧下载接口，保留浏览器下载目录与 ZIP 行为。使用所选目录的面板调用 saveArchiveToFolder。
    */
   async function saveArchive(files, opts) {
     const options = opts || {};
@@ -1343,7 +1395,8 @@
        * 此时对全部候选都读首条消息。标题正常时才走省请求路径。
        */
       const inRangeByCurrent = record.date ? recordInRange(record, normalized) : false;
-      const needsLookup = generic.generic || !record.date || inRangeByCurrent;
+      const hasExplicitTimestamp = record.dateSource === 'title' || record.dateSource === 'naming';
+      const needsLookup = !(options.preview && hasExplicitTimestamp) && (generic.generic || !record.date || inRangeByCurrent);
       if (!needsLookup) { output.push(record); continue; }
       if (attempted >= maxLookups) { truncated += 1; output.push(record); continue; }
       let conversation = null;
@@ -1447,7 +1500,7 @@
         frontIsAuthoritative: conversation.source !== 'dom'
       });
       const text = legacyMode
-        ? renderLegacyMarkdown(resolvedRecord, conversation, { now: options.now })
+        ? renderLegacyMarkdown(resolvedRecord, conversation, { now: options.now, assessment })
         : renderMarkdown(resolvedRecord, conversation, { assessment, now: options.now });
       files.push({ name: '', text, record: resolvedRecord, assessment, warning: gate.warning || '', format: legacyMode ? 'legacy' : 'new' });
       notify('done');
@@ -1519,246 +1572,291 @@
   function mountSection(body, opts) {
     const options = opts || {};
     const initial = defaultRange();
-    const state = { records: [], filtered: null, busy: false };
+    const state = { records: [], allRecords: null, filtered: null, range: null, target: null, busy: false };
 
     const sec = uiEl('div', 'sec');
-    sec.append(uiEl('h4', '', '归档'));
+    sec.append(uiEl('h4', '', '会话归档'));
 
     const rangeRow = uiEl('div', 'arcRange');
     const startInput = uiEl('input');
     startInput.type = 'date';
     startInput.value = initial.start;
-    startInput.title = '开始日期（含）';
+    startInput.setAttribute('aria-label', '开始日期（含）');
     const endInput = uiEl('input');
     endInput.type = 'date';
     endInput.value = initial.end;
-    endInput.title = '结束日期（含）';
+    endInput.setAttribute('aria-label', '结束日期（含）');
     rangeRow.append(uiEl('span', 'arcRangeLabel', '从'), startInput, uiEl('span', 'arcRangeLabel', '到'), endInput);
 
-    const actionRow = uiEl('div', 'row');
-    const btnSearch = uiEl('button', 'primary', '检索会话');
+    const actions = uiEl('div', 'row');
+    const btnSearch = uiEl('button', 'primary', '预览会话');
     const btnSelectAll = uiEl('button', '', '全选');
-    actionRow.append(btnSearch, btnSelectAll);
-
-    const hint = uiEl('div', 'hint', '读取侧栏里的会话名和日期，不会发送或修改任何会话。');
-    const countLine = uiEl('div', 'hint', '');
+    actions.append(btnSearch, btnSelectAll);
+    const countLine = uiEl('div', 'hint');
     const list = uiEl('div', 'arcList');
-    const empty = uiEl('div', 'hint', '还没有检索结果');
-    list.appendChild(empty);
+    const rowCheckboxes = [];
 
     const optionRow = uiEl('div', 'arcOptions');
-    const chkAllowIncomplete = uiEl('input');
-    chkAllowIncomplete.type = 'checkbox';
-    const chkUnknown = uiEl('input');
-    chkUnknown.type = 'checkbox';
-    optionRow.append(
-      uiEl('label', 'arcCheck', '允许保存不完整内容（会标注）'),
-      chkAllowIncomplete,
-      uiEl('label', 'arcCheck', '包含日期未知'),
-      chkUnknown
-    );
+    const addOption = (text) => {
+      const checkbox = uiEl('input');
+      checkbox.type = 'checkbox';
+      const label = uiEl('label', 'arcCheck');
+      label.append(checkbox, uiEl('span', '', text));
+      optionRow.appendChild(label);
+      return checkbox;
+    };
+    const chkUnknown = addOption('包含日期未知的会话');
+    const chkAllowIncomplete = addOption('允许保存不完整内容（会标注）');
 
     const saveRow = uiEl('div', 'row');
-    const btnSave = uiEl('button', 'primary', '保存到文件夹');
-    const btnClear = uiEl('button', '', '清空');
-    saveRow.append(btnSave, btnClear);
-    const status = uiEl('div', 'hint', '');
+    const btnChoose = uiEl('button', '', '选择保存文件夹');
+    const btnSave = uiEl('button', 'primary', '保存选中会话');
+    saveRow.append(btnChoose, btnSave);
+    const folderLine = uiEl('div', 'hint');
+    folderLine.style.overflowWrap = 'anywhere';
+    const status = uiEl('div', 'hint');
     status.style.whiteSpace = 'pre-line';
-
-    sec.append(rangeRow, actionRow, hint, countLine, list, optionRow, saveRow, status);
-
-    const readRange = () => {
-      const normalized = normalizeRange(startInput.value, endInput.value);
-      if (!normalized) return null;
-      startInput.value = normalized.start;
-      endInput.value = normalized.end;
-      return normalized;
-    };
+    status.style.overflowWrap = 'anywhere';
+    status.setAttribute('role', 'status');
+    sec.append(rangeRow, actions, countLine, list, optionRow, saveRow, folderLine, status);
 
     const setStatus = (text) => { status.textContent = text; };
 
+    const syncControls = () => {
+      const selectedCount = state.records.filter((record) => record.checked).length;
+      for (const control of [startInput, endInput, btnSearch, btnChoose, chkAllowIncomplete, ...rowCheckboxes]) {
+        control.disabled = state.busy;
+      }
+      chkUnknown.disabled = state.busy || !state.filtered;
+      btnSelectAll.disabled = state.busy || !state.records.length;
+      btnSelectAll.textContent = selectedCount > 0 && selectedCount === state.records.length ? '取消全选' : '全选';
+      btnSave.disabled = state.busy || !state.target || !selectedCount;
+      btnSave.textContent = selectedCount ? '保存 ' + selectedCount + ' 个会话' : '保存选中会话';
+      btnChoose.textContent = state.target ? '更换保存文件夹' : '选择保存文件夹';
+      folderLine.textContent = state.target ? '保存到 ' + state.target.folder : '尚未选择保存文件夹';
+      const unknownCount = state.filtered?.counts.unknown;
+      countLine.textContent = state.range
+        ? '待选 ' + state.records.length + ' 个 · 已选 ' + selectedCount + ' 个' +
+          (unknownCount ? ' · 日期未知 ' + unknownCount + ' 个' : '')
+        : '';
+    };
+
     const renderList = () => {
       list.innerHTML = '';
+      rowCheckboxes.length = 0;
       if (!state.records.length) {
-        list.appendChild(uiEl('div', 'hint', '没有符合范围的会话'));
-        return;
+        list.appendChild(uiEl('div', 'hint', state.range
+          ? '这个日期范围内没有可选会话'
+          : '选好日期后，点击“预览会话”。'));
       }
       for (const record of state.records) {
         const row = uiEl('div', 'arcRow');
         const box = uiEl('input');
         box.type = 'checkbox';
         box.checked = !!record.checked;
-        box.onchange = () => { record.checked = box.checked; };
+        box.onchange = () => {
+          if (state.busy) return;
+          record.checked = box.checked;
+          syncControls();
+        };
+        rowCheckboxes.push(box);
+
         const main = uiEl('div', 'arcMain');
-        const titleLine = uiEl('div', 'arcTitle', record.title);
-        const metaParts = [];
-        metaParts.push(record.date ? (record.date + (record.time ? ' ' + record.time : '')) : '日期未知');
-        if (record.precision === 'month') metaParts.push('月精度');
-        if (record.course) metaParts.push(record.course + (record.part ? ' · 第' + record.part + '次' : ''));
-        metaParts.push('id ' + record.id.slice(-8));
-        const meta = uiEl('div', 'arcMeta', metaParts.join('　'));
-        main.append(titleLine, meta);
-        if (record.dateSource && record.dateSource !== 'unknown') {
-          main.appendChild(uiEl('span', 'arcBadge', record.dateSource));
+        const titleLine = uiEl('span', 'arcTitle', record.title);
+        titleLine.title = record.title;
+        const meta = [record.date ? record.date + (record.time ? ' ' + record.time : '') : '日期未知'];
+        if (record.precision === 'month') meta.push('仅知月份');
+        if (record.course) meta.push(record.course + (record.part ? ' · 第 ' + record.part + ' 段' : ''));
+        meta.push(record.id.slice(-8));
+
+        const labelId = 'gad-archive-title-' + record.id;
+        titleLine.id = labelId;
+        box.setAttribute('aria-labelledby', labelId);
+        const label = uiEl('label');
+        const boxId = 'gad-archive-select-' + record.id;
+        box.id = boxId;
+        label.htmlFor = boxId;
+        const metaLine = uiEl('span', 'arcMeta', meta.join('　'));
+        metaLine.id = 'gad-archive-details-' + record.id;
+        box.setAttribute('aria-describedby', metaLine.id);
+        label.append(titleLine, metaLine);
+        main.appendChild(label);
+        if (conversationId(record.href) === record.id) {
+          const link = uiEl('a', 'arcMeta', '查看会话 ↗');
+          link.href = record.href;
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          link.setAttribute('aria-label', '在新标签页查看 ' + record.title + ' ' + meta.join('　'));
+          main.appendChild(link);
         }
         row.append(box, main);
         list.appendChild(row);
       }
+      syncControls();
     };
 
-    const renderCounts = (result) => {
-      if (!result) { countLine.textContent = ''; return; }
-      countLine.textContent = '匹配 ' + result.counts.matched + ' 个 · 范围外 ' + result.counts.excluded +
-        ' 个 · 日期未知 ' + result.counts.unknown + ' 个';
+    const applyFilter = (range) => {
+      const checkedIds = new Set(state.records.filter((record) => record.checked).map((record) => record.id));
+      state.range = range;
+      state.filtered = filterByDateRange(state.allRecords, range, { includeUnknown: chkUnknown.checked });
+      state.records = state.filtered.matched
+        .map((record) => ({ ...record, checked: checkedIds.has(record.id) }))
+        .sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.time || '').localeCompare(a.time || ''));
+      renderList();
+    };
+
+    const clearPreview = () => {
+      state.records = [];
+      state.allRecords = null;
+      state.filtered = null;
+      state.range = null;
+      renderList();
+    };
+
+    startInput.oninput = endInput.oninput = () => {
+      if (state.busy) return;
+      clearPreview();
+      setStatus('');
     };
 
     btnSearch.onclick = async () => {
       if (state.busy) return;
-      const range = readRange();
-      if (!range) { setStatus('日期范围无效，请检查开始/结束日期。'); return; }
+      const range = normalizeRange(startInput.value, endInput.value);
+      if (!range) { setStatus('请填写有效的开始和结束日期。'); return; }
+      startInput.value = range.start;
+      endInput.value = range.end;
       state.busy = true;
-      btnSearch.disabled = true;
-      setStatus('正在读取侧栏会话列表…');
+      clearPreview();
+      setStatus('正在读取侧栏会话…');
       try {
+        const now = options.now || new Date();
         const raw = await collectSidebarRecords(document, {
-          onCount: (n) => setStatus('正在读取侧栏会话列表…已加载 ' + n + ' 条')
+          onCount: (count) => setStatus('正在读取侧栏会话…已找到 ' + count + ' 个')
         });
-        const built = buildRecords(raw, { now: new Date() });
-        // 当前打开会话的正文命名消息（若用户正开着它）
+        const built = buildRecords(raw, { now });
         const naming = readVisibleNamingMessage(document);
-        if (naming) {
-          const target = built.find((record) => record.id === naming.conversationId);
-          if (target) {
-            target.date = naming.date;
-            target.time = naming.time;
-            target.precision = naming.precision;
-            target.dateSource = 'naming';
-            target.dateUnknown = false;
-          }
+        const targetRecord = naming && built.find((record) => record.id === naming.conversationId);
+        if (targetRecord) {
+          Object.assign(targetRecord, {
+            date: naming.date, time: naming.time, precision: naming.precision, dateSource: 'naming', dateUnknown: false
+          });
         }
 
-        /*
-         * 关键一步：真实侧栏标题可能全是同一句通用文字，标题判不出日期。
-         * 这时必须逐个打开候选会话、只读最前面 1-2 条消息来拿命名时间戳。
-         * 有网络请求，所以给进度提示和单次上限。
-         */
-        setStatus('正在逐个读取会话首条消息以确定日期…（标题可能不可用）');
         const enriched = await enrichRecordsWithNaming(built, range, {
+          preview: true,
           maxLookups: 80,
           maxMessages: 2,
-          now: new Date(),
-          onProgress: (p) => setStatus('正在读取 ' + (p.index + 1) + '/' + p.total + ' 个会话的首条消息…（标题可能不可用）')
+          now,
+          origin: options.origin,
+          onProgress: (progress) => setStatus('正在核对会话日期…已检查 ' + (progress.index + 1) + ' / ' + progress.total + ' 个')
         });
-
-        state.genericTitles = enriched.genericTitles;
         state.allRecords = enriched.records;
-        const result = filterByDateRange(enriched.records, range, { includeUnknown: chkUnknown.checked });
-        state.filtered = result;
-        state.records = result.matched.map((record) => ({ ...record, checked: false }));
-        renderList();
-        renderCounts(result);
-        const bits = [];
-        if (enriched.genericTitles && enriched.genericTitles.generic) {
-          bits.push('检测到标题重复（如「' + enriched.genericTitles.topTitle + '」占 ' +
-            Math.round(enriched.genericTitles.topRatio * 100) + '%），已改用会话首条消息判日期');
-        }
-        bits.push('侧栏 ' + raw.length + ' 条，按日期范围筛出 ' + state.records.length + ' 条');
-        if (enriched.resolved) bits.push(enriched.resolved + ' 个日期来自首条消息');
-        if (enriched.truncated) bits.push(enriched.truncated + ' 个超出单次读取上限，日期未定');
-        bits.push('勾选后点“保存到文件夹”。');
-        setStatus(bits.join('；'));
-      } catch (e) {
-        setStatus('检索失败：' + String(e && e.message || e));
+        applyFilter(range);
+        const prompt = state.records.length ? '勾选要归档的会话，再选保存文件夹。' : '';
+        setStatus(enriched.truncated
+          ? '还有 ' + enriched.truncated + ' 个会话未核对正文日期。' + prompt
+          : prompt);
+      } catch (error) {
+        setStatus('无法预览会话。' + String(error.message || error));
       } finally {
         state.busy = false;
-        btnSearch.disabled = false;
+        syncControls();
       }
     };
 
     chkUnknown.onchange = () => {
-      if (!state.allRecords) return;
-      const range = readRange();
-      if (!range) return;
-      const result = filterByDateRange(state.allRecords, range, { includeUnknown: chkUnknown.checked });
-      state.filtered = result;
-      state.records = result.matched.map((record) => ({ ...record, checked: false }));
-      renderList();
-      renderCounts(result);
+      if (!state.busy && state.range) applyFilter(state.range);
     };
 
     btnSelectAll.onclick = () => {
-      const allChecked = state.records.length > 0 && state.records.every((record) => record.checked);
-      state.records.forEach((record) => { record.checked = !allChecked; });
-      renderList();
-    };
-
-    btnClear.onclick = () => {
-      state.records = [];
-      state.allRecords = null;
-      state.filtered = null;
-      list.innerHTML = '';
-      list.appendChild(uiEl('div', 'hint', '还没有检索结果'));
-      countLine.textContent = '';
-      setStatus('');
-    };
-
-    btnSave.onclick = async () => {
       if (state.busy) return;
-      const selected = state.records.filter((record) => record.checked);
-      if (!selected.length) { setStatus('先勾选要保存的会话。'); return; }
+      const allChecked = state.records.every((record) => record.checked);
+      state.records.forEach((record, index) => {
+        record.checked = !allChecked;
+        rowCheckboxes[index].checked = record.checked;
+      });
+      syncControls();
+    };
+
+    btnChoose.onclick = async () => {
+      if (state.busy) return;
       state.busy = true;
-      btnSave.disabled = true;
-      setStatus('正在读取 ' + selected.length + ' 个会话…');
+      syncControls();
+      setStatus('请在 Windows 文件夹窗口中选择保存位置。');
       try {
-        // 先问后台：目标目录里已有哪些归档文件？用于判断旧格式 + 按会话 id 去重。
-        const existing = await listExistingArchiveEntries();
-        const result = await archiveRecords(selected, {
-          allowIncomplete: chkAllowIncomplete.checked,
-          existingEntries: existing.entries,
-          onProgress: (p) => {
-            if (p.phase === 'reading') setStatus('正在读取第 ' + (p.index + 1) + '/' + p.total + ' 个：' + p.record.title);
-          }
-        });
-        const lines = [];
-        if (result.files.length) {
-          setStatus('正在写入 ' + result.files.length + ' 个文件…');
-          const range = readRange();
-          const saved = await saveArchive(result.files, {
-            folder: '课程归档',
-            dateFolder: range ? range.start + '_到_' + range.end : undefined,
-            onProgress: (p) => setStatus('正在写入 ' + p.index + '/' + p.total + '：' + p.name)
-          });
-          if (saved.mode === 'downloads') {
-            lines.push('已保存 ' + saved.files.length + ' 个 Markdown 到：' + saved.dirName);
-            lines.push('位置在浏览器下载目录下（下载/课程归档/…），可在 chrome://downloads 查看。');
-          } else {
-            lines.push('已下载 ZIP：' + saved.zipName + '（扩展后台不可用时的兜底，需自行解压）');
-          }
+        const picked = await chooseArchiveFolderInWriter();
+        if (picked.canceled) {
+          setStatus('已取消选择文件夹。');
+        } else if (picked.ok && picked.token && picked.folder) {
+          state.target = { token: picked.token, folder: picked.folder };
+          setStatus('');
+        } else {
+          setStatus(picked.error || '无法打开本地文件夹。请检查本地落盘服务。');
         }
-        if (result.skipped.length) {
-          lines.push('未保存 ' + result.skipped.length + ' 个：' +
-            result.skipped.map((item) => item.title + '（' + item.message + '）').join('；'));
-        }
-        if (result.errors.length) {
-          lines.push('读取失败 ' + result.errors.length + ' 个：' +
-            result.errors.map((item) => item.title + '（' + item.message + '）').join('；'));
-        }
-        if (!lines.length) lines.push('没有生成任何文件。');
-        if (result.files.some((file) => file.assessment.level !== 'full')) {
-          lines.push('注意：本次有文件带“内容不完整”警告，文件头已写明。');
-        }
-        setStatus(lines.join('\n'));
-        // 保存成功的条目打勾取消，避免重复保存
-        for (const record of state.records) record.checked = false;
-        renderList();
-      } catch (e) {
-        setStatus('保存失败：' + String(e && e.message || e));
       } finally {
         state.busy = false;
-        btnSave.disabled = false;
+        syncControls();
       }
     };
 
+    btnSave.onclick = async () => {
+      if (state.busy || !state.target) return;
+      const selected = state.records.filter((record) => record.checked);
+      if (!selected.length) return;
+      const target = state.target;
+      state.busy = true;
+      syncControls();
+      setStatus('正在检查所选文件夹…');
+      try {
+        const existing = await archiveWriterRequest('readFolder', { token: target.token });
+        if (!existing.ok) {
+          if (existing.code === 'archive_folder_expired') state.target = null;
+          setStatus(existing.error || '无法读取所选文件夹。');
+          return;
+        }
+        const result = await archiveRecords(selected, {
+          allowIncomplete: chkAllowIncomplete.checked,
+          existingEntries: existing.entries,
+          now: options.now,
+          origin: options.origin,
+          onProgress: (progress) => {
+            if (progress.phase === 'reading') {
+              setStatus('正在读取第 ' + (progress.index + 1) + ' / ' + progress.total + ' 个会话\n' + progress.record.title);
+            }
+          }
+        });
+        const saved = await saveArchiveToFolder(result.files, target, (progress) => {
+          setStatus('正在写入第 ' + progress.index + ' / ' + progress.total + ' 个文件\n' + progress.name);
+        });
+        if (saved.folderExpired) state.target = null;
+
+        const lines = [];
+        if (saved.files.length) lines.push('已保存 ' + saved.files.length + ' 个 Markdown 文件\n' + target.folder);
+        const duplicateRecords = result.skipped.filter((item) => item.code === 'already_archived').concat(saved.skipped);
+        if (duplicateRecords.length) lines.push(duplicateRecords.length + ' 个会话已在该文件夹归档。');
+        const skipped = result.skipped.filter((item) => item.code !== 'already_archived');
+        if (skipped.length) lines.push(skipped.map((item) => '未保存 ' + item.title + ' · ' + item.message).join('\n'));
+        if (result.errors.length) lines.push(result.errors.map((item) => '读取失败 ' + item.title + ' · ' + item.message).join('\n'));
+        if (saved.errors.length) lines.push(saved.errors.map((item) => '写入失败 ' + item.record.title + ' · ' + item.message).join('\n'));
+        if (saved.files.some(({ file }) => file.warning)) lines.push('不完整的内容已在文件中标注。');
+        const unreadable = Array.isArray(existing.entries) ? existing.entries.filter((entry) => entry.unreadable).length : 0;
+        if (unreadable) lines.push('有 ' + unreadable + ' 个已有 Markdown 文件无法核对。');
+        setStatus(lines.join('\n') || '没有生成文件。');
+
+        const completed = new Set(duplicateRecords.map((record) => record.id));
+        for (const { file } of saved.files) completed.add(file.record.id);
+        state.records.forEach((record, index) => {
+          if (completed.has(record.id)) record.checked = rowCheckboxes[index].checked = false;
+        });
+      } catch (error) {
+        setStatus('保存失败。' + String(error.message || error));
+      } finally {
+        state.busy = false;
+        syncControls();
+      }
+    };
+
+    renderList();
     if (body && body.appendChild) body.appendChild(sec);
     return {
       section: sec,
@@ -1768,6 +1866,7 @@
       setRecords: (records) => { state.records = records; renderList(); }
     };
   }
+
 
   /* ============================ 导出 ============================ */
 

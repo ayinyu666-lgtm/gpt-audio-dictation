@@ -17,7 +17,7 @@ PURE=(
   ManualTouchPolicy NoiseAdaptation NoiseIgnorePolicy OverlayStatus RecordingFlowPolicy RecordingGuard RecordingSettings
   ResumePolicy SendButtonGeometry SessionNaming SessionNamingPolicy WaveformDetector WaveformSamplingPolicy VisualCropTracker
   RecordingRound SegmentSubmitDecision EnvProfile EnvLearnSession AdaptiveSamplingPolicy ScanLabels TickWatchdog ProjectionGeometry
-  DeadlinePressurePolicy
+  DeadlinePressurePolicy DictationProvider GeminiSessionPrompt
 )
 
 FILES=()
@@ -36,6 +36,7 @@ CLASSES=(
   WaveformDetectorTest WaveformSamplingPolicyTest VisualCropTrackerTest
   RecordingRoundTest SegmentSubmitDecisionTest IdleCalibrationTest EnvLearningTest HysteresisTest RealWaveformTest ShareBarLearningTest AdaptiveSamplingTest
   ScanLabelsTest DegenerateSegmentTest TickLoopHardeningTest ProjectionGeometryTest DeadlinePressurePolicyTest
+  GeminiSessionPromptTest
 )
 
 WAVE_DIR="$PWD/app/src/hostTest/resources/waveform"

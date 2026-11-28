@@ -36,18 +36,6 @@ final class WaveformCapture implements FrameSource {
         this.decodeThread = new HandlerThread("waveform-decode");
         this.decodeThread.start();
         this.decodeExecutor = new Handler(decodeThread.getLooper())::post;
-        /*
-         * This source returns full-resolution screen pixels, so the crop guards must not keep
-         * a projection scale left behind by a previous projection session. Without this reset
-         * the fallback path (DictationService swaps in a WaveformCapture when the projection
-         * goes unhealthy) would keep sourceScale=0.25 while every crop here is 1:1 — and a
-         * narrow waveform strip, which passes the 80x24 screen floor but fails the 96x48
-         * quarter-scale floor, would be silently disabled for the rest of the run.
-         *
-         * Resetting in the constructor — rather than at each call site — makes it impossible
-         * for a future fallback path to forget it, and it runs before the first request().
-         */
-        WaveformSamplingPolicy.setSourceScale(1.0f);
     }
 
     /** Stop the decode thread when the service goes away. */

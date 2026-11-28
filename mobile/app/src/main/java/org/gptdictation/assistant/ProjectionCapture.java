@@ -104,6 +104,7 @@ final class ProjectionCapture implements FrameSource {
     /** {@link SystemClock#elapsedRealtime()} of the frame, not of the request. */
     private static long frameTimeMs;
     private static boolean running;
+    private static long sessionSerial;
     /** When the producer was asked to start; 0 while not running. */
     private static long startedAtMs;
     /** Last time the consumer asked for a crop; drives the active-sampling check. */
@@ -129,9 +130,9 @@ final class ProjectionCapture implements FrameSource {
     /** The one shared instance; the service owns its lifetime, not this object. */
     static ProjectionCapture get() { return INSTANCE; }
 
-    /** True from service start until the projection is gone. */
-    static boolean isRunning() {
-        synchronized (LOCK) { return running; }
+    /** Identifies the projection currently allowed to publish frames, or zero while stopped. */
+    static long activeSession() {
+        synchronized (LOCK) { return running ? sessionSerial : 0; }
     }
 
     /** True once at least one full frame has been published for the current run. */
@@ -263,7 +264,7 @@ final class ProjectionCapture implements FrameSource {
      * this call; afterwards it must not be written again unless it is the buffer returned
      * here (which is no longer published).
      */
-    static byte[] publishRaw(byte[] data, int width, int height, int rowStride,
+    static byte[] publishRaw(long session, byte[] data, int width, int height, int rowStride,
                              int pixelStride, long timestampMs) {
         int stride = Math.max(1, pixelStride);
         if (data == null || width <= 0 || height <= 0 || rowStride < width * stride) return null;
@@ -273,6 +274,7 @@ final class ProjectionCapture implements FrameSource {
         if (needed <= 0 || needed > data.length) return null;
         byte[] previous;
         synchronized (LOCK) {
+            if (!running || session != sessionSerial) return null;
             previous = frameBytes;
             frameBytes = data;
             frameWidth = width;
@@ -280,18 +282,16 @@ final class ProjectionCapture implements FrameSource {
             frameRowStride = rowStride;
             framePixelStride = Math.max(1, pixelStride);
             frameTimeMs = timestampMs;
-            running = true;
-            if (startedAtMs == 0) startedAtMs = timestampMs;
             publishedFrames++;
         }
         return previous;
     }
 
     /** Mark the producer as started, before the first frame has arrived. */
-    static void setRunning(boolean value) {
+    static long startSession() {
         synchronized (LOCK) {
-            running = value;
-            startedAtMs = value ? SystemClock.elapsedRealtime() : 0;
+            running = true;
+            startedAtMs = SystemClock.elapsedRealtime();
             lastRequestAtMs = 0;
             lastObservedFrameTimeMs = 0;
             frameBytes = null;
@@ -299,15 +299,14 @@ final class ProjectionCapture implements FrameSource {
             frameHeight = 0;
             frameTimeMs = 0;
             resetStatsLocked();
+            return ++sessionSerial;
         }
-        // Keep the crop guard in step with who actually consumes the rectangle: while this
-        // source is live the consumer sees SCALE-sized pixels, not screen-sized ones.
-        WaveformSamplingPolicy.setSourceScale(value ? SCALE : 1.0f);
     }
 
     /** Mark the producer as gone and drop the frame so stale pixels cannot be served. */
-    static void clear() {
+    static void clear(long session) {
         synchronized (LOCK) {
+            if (session != sessionSerial) return;
             running = false;
             startedAtMs = 0;
             lastRequestAtMs = 0;
@@ -317,8 +316,6 @@ final class ProjectionCapture implements FrameSource {
             frameHeight = 0;
             frameTimeMs = 0;
         }
-        // Back to full-resolution semantics so the accessibility path is never over-guarded.
-        WaveformSamplingPolicy.setSourceScale(1.0f);
     }
 
     private ProjectionCapture() { }

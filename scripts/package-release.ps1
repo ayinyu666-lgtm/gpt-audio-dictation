@@ -164,9 +164,19 @@ $apkResult = Get-Item -LiteralPath $androidApk
   androidApkBuilt = $apkBuilt
 } | ConvertTo-Json
 
-$checksumLines = foreach ($file in @($fullResult, $extensionResult, $androidResult, $apkResult | Where-Object { $_ })) {
-  $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-  "$hash  $($file.Name)"
+$sha256 = [System.Security.Cryptography.SHA256]::Create()
+try {
+  $checksumLines = foreach ($file in @($fullResult, $extensionResult, $androidResult, $apkResult | Where-Object { $_ })) {
+    $stream = [System.IO.File]::OpenRead($file.FullName)
+    try {
+      $hash = [System.BitConverter]::ToString($sha256.ComputeHash($stream)).Replace("-", "").ToLowerInvariant()
+    } finally {
+      $stream.Dispose()
+    }
+    "$hash  $($file.Name)"
+  }
+} finally {
+  $sha256.Dispose()
 }
 $checksumPath = Join-Path $dist ("SHA256SUMS-" + $Version + ".txt")
 [System.IO.File]::WriteAllText($checksumPath, (($checksumLines -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))

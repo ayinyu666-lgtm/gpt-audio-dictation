@@ -14,6 +14,8 @@
  */
 (() => {
   if (window.__gadMain && window.__gadMain.version >= 1) return;
+  const gemini = location.hostname === 'gemini.google.com' ? window.__gadGeminiAdapter : null;
+  if (location.hostname === 'gemini.google.com' && !gemini) return;
 
   const DEFAULTS = {
     preset: 'normal',
@@ -47,10 +49,9 @@
   // 上下文上限相关的节奏参数（毫秒）
   const LIMIT_CONFIRM_GAP_MS = 3000;      // 两次疑似命中之间至少隔这么久才算"连续"
   const LIMIT_SUSPECT_TTL_MS = 15000;     // 单次疑似过这么久没二次命中就忘掉
-  const JUMP_COOLDOWN_MS = 45000;         // 跳到新会话后先别急着开录
+  const JUMP_COOLDOWN_MS = 45000;         // 自动跳转后，暂不再判断上下文上限
   const INJECT_COOLDOWN_MS = 60000;       // 两次注入至少隔这么久
   const INJECT_SETTLE_MS = 600;           // 判定进入新会话后等页面稳定再注入（原来 2.5 秒太慢，注入还没发出去就先开录了）
-  const INJECT_RECORD_BLOCK_MS = 45000;   // 注入后这段时间内、GPT 还在输出时不开新录
   const INJECT_POST_WAIT_MS = 1200;       // 注入发出去之后再压一小会儿，等 GPT 真正开始回答
   const INJECT_COMPOSER_WAIT_MS = 8000;   // 等输入框就绪的上限
   const INJECT_SEND_WAIT_MS = 6000;       // 等「发送」按钮出现并点中的上限
@@ -120,6 +121,7 @@
     segmentIndex: 0,
     lastReason: '',
     error: '',
+    micError: '',
     level: { rms: 0, peak: 0, t: 0 },
     floor: 0.006,
     loud: 0.05,
@@ -142,14 +144,35 @@
     limitSuspectCount: 0,   // 连续疑似次数
     jumpedAt: 0,            // 上一次自动跳到新会话的时刻
     injectAt: 0,            // 上一次注入提示词的时刻
-    injectPendingAt: 0,     // 已排定注入、还没真正发出的时刻（非 0 时禁止开录）
-    injecting: false,       // 正在注入（并发门）
     injectedText: '',       // 上一次注入的文本，用来把这条消息从落盘认领里排除
     lastConversationId: '', // 上一次看到的会话 id，用来判断"是不是换了会话"
     limitHitLoggedFor: '',  // 已经打过日志的命中片段，避免每轮刷屏
     limitWarnedAt: 0,       // 自动跳转关闭时，手动提醒的节流时刻
   };
   window.__gadMain = S;
+  let recordingPath = location.pathname;
+  let routeMic = { pending: 0 };
+  let activeRun = null;
+  let queuedPrompt = null;
+  let activePrompt = null;
+  let rootSubmissionAt = 0;
+  let ownedProvisionalPath = '';
+  let openChatIntent = null;
+  let expectedNewChat = false;
+  let pageStartupAllowed = true;
+  const sharedAudio = gemini && window.__gadCreateGeminiAudioSource?.({
+    onChange: postStatus,
+    onLost: () => api.stop()
+  });
+  if (sharedAudio) {
+    window.addEventListener('gad:choose-gemini-audio', () => {
+      if (!S.running && navigator.userActivation?.isActive) void sharedAudio.choose();
+    });
+    window.addEventListener('pagehide', () => {
+      if (S.running && sharedAudio.status().shared) api.stop();
+      else sharedAudio.release();
+    });
+  }
 
   // 页面刷新/关闭不会重建扩展面板的 outbox；把尚未交给面板的轻量任务留在本机
   // localStorage 里。只保存任务元数据，不保存回答正文；回答由页面恢复后重新读取。
@@ -174,6 +197,7 @@
    * 换会话的判断必须靠它：只看 href 全串的话，同一会话里改了个 query 也会被当成换会话。
    */
   function conversationIdFromHref(href) {
+    if (gemini) return gemini.conversationIdFromHref(href);
     try {
       const u = new URL(String(href || ''), location.href);
       const m = /^\/c\/([^/?#]+)/.exec(u.pathname);
@@ -183,19 +207,24 @@
     }
   }
 
+  function isNewChatUrl(href) {
+    if (gemini) return gemini.isRootUrl(href);
+    try { return new URL(href, location.href).pathname === '/'; } catch { return false; }
+  }
+
   function rootToConversationRoute(fromRoute, toRoute) {
     try {
       const from = new URL(fromRoute);
       const to = new URL(toRoute);
-      return from.origin === to.origin && from.pathname === '/' && /^\/c\//.test(to.pathname);
+      return from.origin === to.origin && isNewChatUrl(from.href) && !!conversationIdFromHref(to.href);
     } catch {
       return false;
     }
   }
-  function migrateRootQueueJobs(fromHref, toHref) {
+  function migrateRootQueueJobs(fromHref, toHref, fromOwnedProvisional = false) {
     const fromRoute = queueRouteKey(fromHref);
     const toRoute = queueRouteKey(toHref);
-    if (!rootToConversationRoute(fromRoute, toRoute)) return false;
+    if (!fromOwnedProvisional && !rootToConversationRoute(fromRoute, toRoute)) return false;
     let changed = 0;
     for (const job of S.saveQueue) {
       if ((job.routeKey || queueRouteKey(job.url)) !== fromRoute) continue;
@@ -220,6 +249,7 @@
         durationSec: job.durationSec,
         speechSec: job.speechSec,
         course: job.course || '',
+        subDir: job.subDir,
         userOrdinal: Number(job.userOrdinal) || 0,
         userFingerprint: job.userFingerprint || '',
         userLooseFingerprint: job.userLooseFingerprint || '',
@@ -361,7 +391,6 @@
         S.setSettings(d.payload);
         // 如果用户把"自动开始"关了，而这一轮是我们自动开的，就停下来
         if (S.autoStarted && S.running && !S.settings.autoStart) {
-          S.autoStarted = false;
           api.stop();
           log('info', '自动开始已关闭，本轮停止');
         }
@@ -372,6 +401,9 @@
         break;
       case 'stop':
         api.stop();
+        break;
+      case 'releaseSharedAudio':
+        if (!S.running) sharedAudio?.release();
         break;
       case 'ping':
         postSaveQueueState(true);
@@ -500,42 +532,67 @@
 
   /* ------------------------- 1. 麦克风电平 ------------------------- */
 
+  function micRequestError(error) {
+    switch (error?.name) {
+      case 'NotAllowedError': return '无法访问麦克风，请检查浏览器给当前站点的麦克风权限。';
+      case 'NotFoundError': return '没有找到可用的麦克风。';
+      case 'NotReadableError': return '浏览器无法读取麦克风，请检查设备连接及占用情况。';
+      default: return '无法启动麦克风（' + (error?.name || '未知错误') + '）。';
+    }
+  }
+
   function installMicHook() {
     if (S.micWrapped) return true;
     const md = navigator.mediaDevices;
     if (!md || typeof md.getUserMedia !== 'function') return false;
     const original = md.getUserMedia.bind(md);
     md.getUserMedia = async function (constraints) {
-      const stream = await original(constraints);
+      if (!constraints?.audio) return original(constraints);
+      syncRecordingRoute();
+      const mic = routeMic;
+      const run = activeRun;
+      const useShared = !constraints.video && run && sharedAudio?.status().shared;
+      let stream;
+      mic.pending += 1;
       try {
-        if (!constraints || constraints.audio) {
-          /*
-           * 关键：ChatGPT 每开一段听写都会走一次 getUserMedia，拿到的是一条全新的流。
-           * 早先这里只在"还没分析器"时挂一次，于是从第二段起我们还在读上一段那条
-           * 已经结束的流 —— 电平恒为 0、说话时长恒为 0、永远不发送。实测就是这个。
-           * 现在每次新流都重新挂，并把旧的分析器断开。
-           */
-          const AC = window.AudioContext || window.webkitAudioContext;
-          const ac = S.audioContext || new AC();
-          await ac.resume().catch(() => {});
-          const src = ac.createMediaStreamSource(stream);
-          const an = ac.createAnalyser();
-          an.fftSize = 4096;
-          an.smoothingTimeConstant = 0;
-          src.connect(an);
-          const oldAnalyser = S.analyser;
-          const oldSource = S.sourceNode;
-          S.analyser = an;
-          S.sourceNode = src;
-          S.buffer = new Float32Array(an.fftSize);
-          S.audioContext = ac;
-          S.micReadyAt = now();
-          S.zeroRunSince = 0;
-          try { if (oldSource) oldSource.disconnect(); } catch { /* 忽略 */ }
-          try { if (oldAnalyser) oldAnalyser.disconnect(); } catch { /* 忽略 */ }
-          log('info', '已挂上麦克风通道（第 ' + (S.streams = (S.streams || 0) + 1) + ' 条流）');
-          post('mic', { ready: true, sampleRate: ac.sampleRate });
+        stream = useShared ? sharedAudio.createInput() : await original(constraints);
+      } catch (error) {
+        syncRecordingRoute();
+        if (mic === routeMic && run && run === activeRun) {
+          const message = useShared ? '共享音频无法读取，请重新选择音源。' : micRequestError(error);
+          if (S.micError !== message) log('warn', message);
+          S.micError = message;
+          S.nextStartAt = now() + 2000;
         }
+        throw error;
+      } finally {
+        mic.pending -= 1;
+      }
+      syncRecordingRoute();
+      if (mic !== routeMic) return stream;
+      S.micError = '';
+      try {
+        // 每段听写都有新流，同步接好分析器，别让 Web Audio 的恢复阻塞页面取得录音流。
+        const AC = window.AudioContext || window.webkitAudioContext;
+        const ac = S.audioContext || new AC();
+        const src = ac.createMediaStreamSource(stream);
+        const an = ac.createAnalyser();
+        an.fftSize = 4096;
+        an.smoothingTimeConstant = 0;
+        src.connect(an);
+        const oldAnalyser = S.analyser;
+        const oldSource = S.sourceNode;
+        S.analyser = an;
+        S.sourceNode = src;
+        S.buffer = new Float32Array(an.fftSize);
+        S.audioContext = ac;
+        S.micReadyAt = now();
+        S.zeroRunSince = 0;
+        try { if (oldSource) oldSource.disconnect(); } catch { /* 忽略 */ }
+        try { if (oldAnalyser) oldAnalyser.disconnect(); } catch { /* 忽略 */ }
+        log('info', '已挂上' + (useShared ? '共享音频' : '麦克风') + '通道（第 ' + (S.streams = (S.streams || 0) + 1) + ' 条流）');
+        post('mic', { ready: true, sampleRate: ac.sampleRate });
+        void ac.resume().catch(() => {});
       } catch (e) {
         S.error = '挂接分析器失败: ' + e;
         log('error', S.error);
@@ -652,31 +709,43 @@
     send: ['发送', 'Send', 'Senden']
   };
 
+  function visibleMatch(selector, root = document) {
+    const first = root.querySelector(selector);
+    if (!first) return null;
+    const visible = (node) => typeof node.getClientRects !== 'function' || node.getClientRects().length > 0;
+    return visible(first) ? first : Array.from(root.querySelectorAll(selector)).find(visible) || null;
+  }
+
+  function chatgptComposer() {
+    return visibleMatch(COMPOSER_SELECTOR) || visibleMatch('[contenteditable="true"]');
+  }
+
   function buttonFor(labels) {
     const list = Array.isArray(labels) ? labels : [labels];
     for (const label of list) {
-      const exact = document.querySelector('button[aria-label="' + label + '"]');
+      const exact = visibleMatch('button[aria-label="' + label + '"]');
       if (exact) return exact;
     }
     // The send control has a stable test id across several ChatGPT layouts.
     if (list === BUTTON_LABELS.send) {
-      const byTestId = document.querySelector('[data-testid="send-button"]');
+      const byTestId = visibleMatch('[data-testid="send-button"]');
       if (byTestId) return byTestId;
     }
     return null;
   }
 
-  const btn = (kind) => buttonFor(BUTTON_LABELS[kind] || kind);
+  const btn = (kind) => gemini ? gemini.button(kind) : buttonFor(BUTTON_LABELS[kind] || kind);
 
   function readUi() {
-    const pm = document.querySelector('div.ProseMirror[contenteditable="true"]')
-      || document.querySelector('[contenteditable="true"]');
+    if (gemini) return gemini.readUi();
+    const pm = chatgptComposer();
     /*
      * 录音中 = 旧版「转录并发送」在，或新版「停止听写」在，或新版正在收尾（正在完成听写）。
      * 「停止听写」在旧版只是"启动中、可取消"，在新版是录音期的常驻按钮，两种都算在录音。
      */
-    const dictationActive = !!btn('transcribeSend') || !!btn('cancelDictate')
-      || !!btn('stopDictate') || !!btn('finishingDictate');
+    const transcribeSend = !!btn('transcribeSend');
+    const cancelDictate = !!btn('cancelDictate');
+    const stopDictate = !!btn('stopDictate');
     /*
      * 收尾中（新版点了发送之后那几秒）：这时候输入框里的文字还没清掉，
      * 既不能当成"还在录"，也不能当成"已经发完"，必须判成 transcribing 让主循环等着。
@@ -685,16 +754,15 @@
     return {
       hasComposer: !!pm,
       composerText: pm ? (pm.innerText || '').replace(/\s+/g, '') : '',
-      recording: dictationActive && !finishing,
-      dictationStarting: !btn('transcribeSend') && !!btn('cancelDictate'),
+      recording: (transcribeSend || cancelDictate || stopDictate) && !finishing,
+      dictationStarting: cancelDictate && !transcribeSend && !stopDictate && !finishing,
       transcribing: !!btn('cancelTranscribe') || finishing,
       /*
        * 麦克风"可以开录" = 「听写」按钮在且没被禁用。
        * 实测（2026-10-21）：GPT 生成答案期间这个按钮存在但 disabled，点了没反应。
        * 只判存在会不停空点；只判不存在又会在禁用期干等。两个都要看。
        */
-      micIdle: !isDisabled(btn('dictate')) && !!btn('dictate'),
-      generating: !!buttonFor(['停止', 'Stop', 'Stopp'])
+      micIdle: !isDisabled(btn('dictate')) && !!btn('dictate')
     };
   }
 
@@ -708,8 +776,15 @@
    * 所以这里直接返回 false，让调用方下一轮再试，而不是白等一整轮退避。
    */
   const click = (label) => {
+    if (gemini) {
+      if (isNewChatUrl(location.href) && label === 'send') rootSubmissionAt = now();
+      return gemini.click(label);
+    }
     const b = btn(label);
     if (!b || isDisabled(b)) return false;
+    if (isNewChatUrl(location.href) && (label === 'send' || label === 'transcribeSend')) {
+      rootSubmissionAt = now();
+    }
     b.click();
     return true;
   };
@@ -865,16 +940,43 @@
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+  function cancelPromptWork() {
+    if (queuedPrompt !== null) clearTimeout(queuedPrompt);
+    queuedPrompt = null;
+    activePrompt = null;
+  }
+
+  function stopRecording(reason = '已停止') {
+    if (!S.running) return;
+    S.running = false;
+    S.autoStarted = false;
+    activeRun = null;
+    S.nextStartAt = 0;
+    S.segment = null;
+    S.pending = null;
+    S.pendingComposerText = '';
+    cancelPromptWork();
+    if (sharedAudio?.status().shared) sharedAudio.release();
+    log('info', '■ ' + reason);
+    setState('off');
+    post('running', { running: false });
+  }
+
   const api = {
-    start(reason) {
-      if (S.running) return;
+    start(reason, automatic = false) {
+      syncRecordingRoute();
+      pageStartupAllowed = false;
+      if (S.running || sharedAudio?.status().selecting) return;
       S.running = true;
+      S.autoStarted = automatic;
+      activeRun = {};
       S.sessionStart = now();      // 这节课的起点，落盘文件名用它
       S.segmentIndex = 0;
       S.sentCount = 0;
       S.lastReason = '';
       S.segments = [];
       S.error = '';
+      S.micError = '';
       S.floor = 0.006;
       log('info', '▶ 自动听写已开启' + (reason ? '（' + reason + '）' : ''));
       setState('waiting');
@@ -884,16 +986,13 @@
        * 可供触发，提示词就会永远不发。这里补一个入口：开始跑的时候如果人就在
        * 空白新会话上，先把提示词发出去，再开录。
        */
-      if (!conversationIdFromHref(location.href)) queuePromptInjection('空白新会话');
+      if (isNewChatUrl(location.href)) queuePromptInjection('空白新会话');
     },
     stop() {
-      if (!S.running) return;
-      S.running = false;
-      S.nextStartAt = 0;
-      log('info', '■ 已停止');
-      setState('off');
-      post('running', { running: false });
-      postStatus();
+      syncRecordingRoute();
+      pageStartupAllowed = false;
+      if (S.running && readUi().recording) click('cancelDictate') || click('stopDictate');
+      stopRecording();
     },
     pushStatus() { postStatus(); },
     snapshot() { return buildStatus(); }
@@ -906,6 +1005,7 @@
     tickCount += 1;
     lastProgress = now();      // 心跳：看门狗靠这个判断主循环是不是真的卡住了
     try {
+      syncRecordingRoute();
       if (!S.analyser) installMicHook();
 
       maybeHandleContextLimit();
@@ -945,6 +1045,10 @@
   }
 
   async function tryStart(ui) {
+    if (expectedNewChat && now() - S.jumpedAt < JUMP_COOLDOWN_MS) return;
+    // 页面显示「正在启动」时可能仍在等设备或权限。启动完成后再采样，避免误取消。
+    if (!ui.transcribing && (ui.dictationStarting || routeMic.pending)) return;
+    if (queuedPrompt !== null || activePrompt) return;
     // 页面已经在录音了（用户自己点的，或上一轮留下的），直接接管，不要干等
     if (ui.recording) {
       S.segmentIndex += 1;
@@ -969,29 +1073,26 @@
       return;
     }
     if (!ui.micIdle) return;
-    // 刚跳到新会话：页面和提示词流程都还没走完，这时候开录只会录到空段
-    if (S.jumpedAt && now() - S.jumpedAt < JUMP_COOLDOWN_MS) return;
-    /*
-     * 提示词还没落地就开录，是「新会话第一句没发出去」的另一半原因：
-     * 录到的第一段会把提示词文本一起吞进输入框，最后当成转录发出去。
-     * 排定注入（injectPendingAt）到注入真正结束（injecting）之间一律不开录。
-     */
-    if (S.injectPendingAt || S.injecting) return;
     if (S.injectAt && now() - S.injectAt < INJECT_POST_WAIT_MS) return;
-    // 刚注入提示词、GPT 还在回忆任务要求：等它答完再开录，否则会录进答话干扰
-    if (S.injectAt && ui.generating && now() - S.injectAt < INJECT_RECORD_BLOCK_MS) return;
     /*
      * 只剩"真失败"才退避。早先这里不分青红皂白退避 2 秒，等于每段白等 2 秒；
      * 而按钮被禁用（GPT 还在生成答案）的情况现在由 micIdle / click() 挡住，
      * 不会空点也不会刷日志，所以这里只保留点击失败后的退避。
      */
     if (S.nextStartAt && now() < S.nextStartAt) return;
+    const run = activeRun;
     if (!click('dictate')) return;
+    syncRecordingRoute();
+    if (run !== activeRun) return;
     let after = readUi();
-    for (let i = 0; i < 8 && !after.recording && !after.transcribing; i += 1) {
+    for (let i = 0; i < 8 && !after.transcribing; i += 1) {
+      if (after.recording && !after.dictationStarting && !routeMic.pending) break;
       await sleep(250);
+      syncRecordingRoute();
+      if (run !== activeRun) return;
       after = readUi();
     }
+    if (!after.transcribing && (after.dictationStarting || routeMic.pending)) return;
     if (!after.recording && !after.transcribing) {
       S.nextStartAt = now() + 2000;
       log('warn', '点了「听写」但 2 秒内没进入录音状态，稍后重试');
@@ -1036,6 +1137,8 @@
       log('warn', '读不到麦克风电平（探针挂晚了），重开这一段');
       click('cancelDictate');
       await sleep(700);
+      syncRecordingRoute();
+      if (S.segment !== seg) return;
       S.segment = null;
       setState('idle');
       return;
@@ -1053,6 +1156,8 @@
         log('warn', '麦克风那一路连续 8 秒全是绝对零（挂到了已结束的流），重开这一段');
         click('cancelDictate');
         await sleep(700);
+        syncRecordingRoute();
+        if (S.segment !== seg) return;
         S.analyser = null;
         S.sourceNode = null;
         S.zeroRunSince = 0;
@@ -1127,8 +1232,11 @@
      * 收口动作：旧版一键「转录并发送」优先；新版没有这个按钮，改成点「发送」。
      * 新版「停止听写」是"放弃"语义（点了转写文字就没了），绝不能拿来收口。
      */
+    const geminiBefore = gemini ? outerMatches(USER_MESSAGE_SELECTOR) : null;
     const dispatchAttempted = viaClick ? (click('transcribeSend') || click('send')) : false;
-    S.pending = { seg, reason, t0: now(), dispatchAttempted };
+    syncRecordingRoute();
+    if (S.segment !== seg) return;
+    S.pending = { seg, reason, t0: now(), dispatchAttempted, geminiBefore };
     S.segment = null;
     setState('finalizing', reason);
     log('info', '第 ' + seg.index + ' 段收口：' + reason +
@@ -1157,10 +1265,20 @@
      * 空了就说明「转录并发送」已经把文字发出去了；还留着文字，就说明没自动发出去，补点一次「发送」。
      */
     let sent = !!p.dispatchAttempted && !ui.composerText;
-    if (!sent) {
+    if (gemini && p.dispatchAttempted) {
+      const users = outerMatches(USER_MESSAGE_SELECTOR);
+      const lastUser = users[users.length - 1];
+      sent = !!lastUser && !p.geminiBefore.includes(lastUser) && !!gemini.userText(lastUser);
+      if (!sent && now() - p.t0 < SEND_CLEAR_WAIT_MS) return;
+      if (sent) S.pendingComposerText = gemini.userText(lastUser);
+      else log('warn', 'Gemini 未提交可见转录，本段未归档。');
+    } else if (!sent) {
       if (ui.composerText) {
-        log('warn', '文字留在输入框里没自动发出去，补点一次“发送”');
+        log(gemini ? 'info' : 'warn', gemini ? 'Gemini 转录已完成，发送当前段' : '文字留在输入框里没自动发出去，补点一次“发送”');
+        captureComposerTextForSave();
         const fallbackDispatched = click('send');
+        syncRecordingRoute();
+        if (S.pending !== p) return;
         /*
          * 实测（2026-10-21）：点了「发送」之后输入框要 3.5 秒才清空，
          * 中间还会短暂出现「正在完成听写」。只等 700ms 就查必然看到文字还在，
@@ -1171,6 +1289,9 @@
         let cleared = !readUi().composerText;
         while (!cleared && now() < deadline) {
           await sleep(200);
+          syncRecordingRoute();
+          if (S.pending !== p) return;
+          lastProgress = now();
           cleared = !readUi().composerText;
         }
         if (fallbackDispatched && cleared) {
@@ -1264,8 +1385,8 @@
    * 它完全跑在自己的定时器上，不参与主循环，慢一点、失败都无所谓——
    * 录音和发送的节奏一秒都不会被它影响。
    */
-  const USER_MESSAGE_SELECTOR = '[class~="group/user-message"]';
-  const ANSWER_TEXT_SELECTOR = '[class*="MarkdownRoot"]';
+  const USER_MESSAGE_SELECTOR = gemini?.userSelector || '[class~="group/user-message"]';
+  const ANSWER_TEXT_SELECTOR = gemini?.answerSelector || '[class*="MarkdownRoot"]';
   const COMPOSER_SELECTOR = 'div.ProseMirror[contenteditable="true"]';
 
   function outerMatches(selector) {
@@ -1325,15 +1446,15 @@
     // 我们注入的任务提示词也是一条用户消息，绝不能让它被当成一段转录落盘
     const injectedFp = S.injectedText ? textFingerprint(S.injectedText) : '';
     const injectedLoose = S.injectedText ? looseFingerprint(S.injectedText) : '';
-    const promptText = String(S.settings.newSessionPrompt || '');
+    const promptText = effectiveSessionPrompt();
     const promptFp = promptText ? textFingerprint(promptText) : '';
     const promptLoose = promptText ? looseFingerprint(promptText) : '';
     return users.map((node, index) => {
       const nextUser = users[index + 1] || null;
       const answerNodes = answers.filter((answer) =>
         follows(answer, node) && (!nextUser || follows(nextUser, answer)));
-      const userText = cleanNodeText(node);
-      const answerText = answerNodes.map(cleanNodeText).filter(Boolean).join('\n\n');
+      const userText = (gemini?.userText || cleanNodeText)(node);
+      const answerText = answerNodes.map(gemini?.answerText || cleanNodeText).filter(Boolean).join('\n\n');
       const fp = textFingerprint(userText);
       const loose = looseFingerprint(userText);
       const isInjected =
@@ -1359,8 +1480,12 @@
     if (!S.settings.saveEnabled || !S.pending || S.pendingComposerText) return;
     const ui = readUi();
     if (!ui.transcribing) return;
-    const composer = document.querySelector(COMPOSER_SELECTOR);
-    const text = composer ? String(composer.innerText || '').trim() : '';
+    captureComposerTextForSave();
+  }
+
+  function captureComposerTextForSave() {
+    if (!S.settings.saveEnabled || !S.pending || S.pendingComposerText) return;
+    const text = gemini ? gemini.composerText() : String(chatgptComposer()?.innerText || '').trim();
     if (text) S.pendingComposerText = text;
   }
 
@@ -1387,22 +1512,12 @@
       .join('|')).replace(/[^a-zA-Z0-9._:-]/g, '_').slice(0, 140);
     const routeKey = queueRouteKey(location.href);
     const turns = chatTurns();
-    const userTurnBase = Number(seg.userTurnBase);
     const previousOrdinal = Number(S.lastQueuedUserOrdinalByRoute[routeKey]) || 0;
-    const userOrdinal = previousOrdinal
-      ? Math.max(previousOrdinal + 1, turns.length)
-      : Math.max(Math.max(0, userTurnBase || 0) + 1, turns.length);
+    const userOrdinal = Math.max(previousOrdinal, Number(seg.userTurnBase) || 0) + 1;
     S.lastQueuedUserOrdinalByRoute[routeKey] = userOrdinal;
-    /*
-     * 会话一长，ChatGPT 会把旧轮次从 DOM 移走（实测这个会话只剩最近 10 轮）。
-     * 所以"第 N 轮"这种全局序号在页面上根本取不到，必须用文本指纹认领本段自己的消息。
-     * 优先用输入框里抓到的文本；抓不到就退回"窗口里最新的那条用户消息"——
-     * 刚发出去的段落一定在窗口末尾。
-     */
-    const lastTurn = turns.length ? turns[turns.length - 1] : null;
-    const capturedFingerprint = S.pendingComposerText
-      ? textFingerprint(S.pendingComposerText)
-      : (lastTurn ? lastTurn.fingerprint : '');
+    const visibleTurn = turns.find((turn) => turn.ordinal === userOrdinal && !turn.isInjected);
+    const composerText = S.pendingComposerText;
+    const capturedFingerprint = composerText ? textFingerprint(composerText) : (visibleTurn?.fingerprint || '');
     S.saveQueue.push({
       saveId,
       index: seg.index,
@@ -1416,10 +1531,11 @@
       speechSec: Math.round(seg.speechMs / 100) / 10,
       // 分类在入队时冻结；之后切换分类不会把旧段写成新分类。
       course: String(seg.saveCourse || ''),
+      subDir: saveTarget().subDir,
       userOrdinal,
       userFingerprint: capturedFingerprint,
-      userLooseFingerprint: S.pendingComposerText ? looseFingerprint(S.pendingComposerText) : (lastTurn ? lastTurn.loose : ''),
-      userFingerprintSource: S.pendingComposerText ? 'composer' : (lastTurn ? 'latest' : ''),
+      userLooseFingerprint: composerText ? looseFingerprint(composerText) : (visibleTurn?.loose || ''),
+      userFingerprintSource: composerText ? 'composer' : (visibleTurn ? 'ordinal' : ''),
       blocked: false,
       lastError: '',
       lastSeen: '',
@@ -1434,37 +1550,19 @@
     }
   }
 
-  /* 为一段待保存记录找它在页面上的轮次；找不到返回 null。 */
-  /*
-   * 为一段待保存记录认领它在页面上的轮次。
-   * 只用文本指纹，不看"第几轮"：DOM 里只有最近若干轮，绝对序号不可用。
-   * 指纹命中取最后一次出现；没有指纹时只允许"刚入队"的段落用窗口最后一条，
-   * 避免积压的旧任务互相串答案。
-   */
+  // A delayed DOM update must not assign the previous transcript or the startup prompt.
   function resolveJobTurn(job, turns) {
-    if (!turns.length) return null;
-    // 第一道闸：注入的提示词那一轮永远不参与认领（无论后面怎么匹配）
-    const usable = turns.filter((item) => !item.isInjected);
+    const usable = turns.filter((item) => !item.isInjected && item.userText);
     if (!usable.length) return null;
-    turns = usable;
-
-    let fresh = now() - (Number(job.queuedAt) || 0) <= 90000;
-    // 第二道闸：刚注入过提示词的这一分钟内，不许用"窗口最后一条"兜底，
-    // 否则 GPT 对提示词的回话会被当成某段转录的答案。
-    if (S.injectAt && now() - S.injectAt < INJECT_COOLDOWN_MS) fresh = false;
-
-    if (job.userFingerprint) {
-      const exact = turns.filter((item) => item.fingerprint === job.userFingerprint);
-      if (exact.length) return exact[exact.length - 1];
-    }
-    if (job.userLooseFingerprint) {
-      const loose = turns.filter((item) => item.loose === job.userLooseFingerprint);
-      if (loose.length) return loose[loose.length - 1];
-    }
-    // 指纹都对不上但还没超时：刚发出去的那一段几乎一定是窗口里最新的用户消息。
-    // 宁可认领最新一条，也不要因为差一个标点就把整段内容丢掉。
-    if (fresh) return turns[turns.length - 1];
-    return null;
+    const byOrdinal = usable.find((item) => item.ordinal === job.userOrdinal);
+    const exact = job.userFingerprint
+      ? usable.filter((item) => item.fingerprint === job.userFingerprint) : [];
+    const loose = job.userLooseFingerprint
+      ? usable.filter((item) => item.loose === job.userLooseFingerprint) : [];
+    const matches = exact.length ? exact : loose;
+    if (matches.length) return matches.includes(byOrdinal) ? byOrdinal : (matches.length === 1 ? matches[0] : null);
+    if (job.userFingerprint || job.userLooseFingerprint) return null;
+    return now() - (Number(job.queuedAt) || 0) <= 90000 ? (byOrdinal || null) : null;
   }
   /*
    * 处理待保存队列。
@@ -1500,7 +1598,7 @@
     }
 
     const turns = chatTurns();
-    const generating = !!buttonFor(['停止', 'Stop', 'Stopp']);
+    const generating = gemini ? gemini.readUi().generating : !!buttonFor(['停止', 'Stop', 'Stopp']);
     let dirty = false;
 
     for (const job of candidates) {
@@ -1560,7 +1658,7 @@
         user: turn.userText,
         assistant: answer,
         // 空串有意义：writer 收到 '' 就把文件直接放课程目录，不要替换成默认值
-        subDir: saveTarget().subDir
+        subDir: job.subDir ?? saveTarget().subDir
       });
       job.submittedAt = now();
       persistSaveQueue();
@@ -1607,6 +1705,9 @@
       loud: S.loud,
       threshold: S.threshold,
       micReady: !!S.analyser,
+      micStarting: S.running && routeMic.pending > 0,
+      micError: S.micError,
+      sharedAudio: sharedAudio?.status(),
       sampleDt: Math.round(S.sampleDt),
       windowMs: Math.round(S.windowMs),
       tuning: t,
@@ -1646,7 +1747,7 @@
   }
 
   setInterval(() => {
-    if (now() - lastProgress > 5000) {
+    if (S.running && now() - lastProgress > 5000) {
       log('warn', '主循环 5 秒没动静，自动重启');
       lastProgress = now();
       loop();
@@ -1761,6 +1862,7 @@
 
   /** 优先点侧边栏的「新聊天」，点不到才退回落地点首页；域名一律动态取。 */
   function openNewChat() {
+    if (gemini) return gemini.openNewChat();
     try {
       const candidates = Array.from(document.querySelectorAll('a[href="/"], a[href="' + location.origin + '/"]'));
       for (const node of candidates) {
@@ -1786,47 +1888,51 @@
    * 把提示词写进输入框并发送。这段文本之后会被 chatTurns() 标成 isInjected，
    * 不会被落盘认领成转录段。
    */
-  /**
-   * 排定一次提示词注入。
-   *
-   * 冷却门必须在这里就占位：早先只判 injectAt，而 injectAt 要等 2.5 秒后
-   * 真正执行时才写，这个空档里 URL 轮询又转两圈，各排一个定时器，双双通过
-   * 冷却门 —— 同一句提示词就被写两遍、发两遍（用户实测到「…任务要求。…任务要求。」）。
-   */
   function queuePromptInjection(reason) {
     if (!S.running || S.state === 'off') return false;
     if (S.settings.autoInjectPrompt === false) return false;
-    if (S.injecting || S.injectPendingAt) return false;
-    if (now() - (S.injectAt || 0) < INJECT_COOLDOWN_MS) return false;
-    S.injectPendingAt = now();
-    // 先把主循环压住，别让它在提示词发出去之前就点开录音（"第一轮没提醒"的另一半原因）
+    if (activePrompt || queuedPrompt !== null) return false;
+    if (S.injectAt && now() - S.injectAt < INJECT_COOLDOWN_MS) return false;
     if (S.state === 'idle' || S.state === 'waiting') setState('idle');
     log('info', '准备注入提示词（' + reason + '）');
-    setTimeout(() => {
-      S.injectPendingAt = 0;
+    const timer = setTimeout(() => {
+      syncRecordingRoute();
+      if (queuedPrompt !== timer) return;
+      queuedPrompt = null;
       if (!S.running) return;
       injectPrompt().catch(() => {});
     }, INJECT_SETTLE_MS);
+    queuedPrompt = timer;
     return true;
   }
 
+  function effectiveSessionPrompt() {
+    return String(gemini
+      ? S.settings.geminiSessionPrompt ?? window.__gadGeminiSessionPrompt(S.settings.language)
+      : S.settings.newSessionPrompt || '').trim();
+  }
+
   async function injectPrompt() {
-    const text = String(S.settings.newSessionPrompt || '').trim();
+    syncRecordingRoute();
+    if (activePrompt) return false;
+    const text = effectiveSessionPrompt();
     if (!text) {
       log('warn', '提示词为空，跳过注入');
       return false;
     }
-    /*
-     * 先占住位置再动手：冷却门和并发门都看 injectAt / injecting，
-     * 早先是等真正写完才写 injectAt，2.5 秒的排期窗口里能被排两次，
-     * 结果同一句话写两遍发两遍（用户实测到「…任务要求。…任务要求。」）。
-     */
-    if (S.injecting) return false;
-    S.injecting = true;
+    if (queuedPrompt !== null) clearTimeout(queuedPrompt);
+    queuedPrompt = null;
+    const job = {};
+    activePrompt = job;
+    const isCurrent = () => {
+      syncRecordingRoute();
+      return activePrompt === job;
+    };
     S.injectAt = now();
     S.injectedText = text;
     try {
-      const composer = await waitForComposer(INJECT_COMPOSER_WAIT_MS);
+      const composer = await waitForComposer(INJECT_COMPOSER_WAIT_MS, isCurrent);
+      if (!isCurrent()) return false;
       if (!composer) {
         log('warn', '找不到输入框，提示词没注入');
         return false;
@@ -1841,6 +1947,7 @@
           composer.dispatchEvent(new InputEvent('input', { bubbles: true }));
         }
         await sleep(120);
+        if (!isCurrent()) return false;
       }
       let written = false;
       try {
@@ -1864,6 +1971,7 @@
       const sendDeadline = now() + INJECT_SEND_WAIT_MS;
       let sent = false;
       while (!sent && now() < sendDeadline) {
+        if (!isCurrent()) return false;
         if (click('send')) sent = true;
         else await sleep(150);
       }
@@ -1876,41 +1984,46 @@
       let cleared = false;
       while (!cleared && now() < clearDeadline) {
         await sleep(150);
-        const pm = document.querySelector(COMPOSER_SELECTOR);
+        if (!isCurrent()) return false;
+        const pm = gemini ? gemini.composer() : chatgptComposer();
         cleared = !pm || !String(pm.innerText || pm.textContent || '').trim();
       }
-      log('ok', '已在新会话注入提示词，请等待 ChatGPT 回忆任务要求' + (cleared ? '' : '（文字还在输入框里，可能没发出去）'));
+      log('ok', (gemini ? '已向 Gemini 提交本会话处理规则' : '已在新会话注入提示词，请等待 ChatGPT 回忆任务要求') + (cleared ? '' : '（文字还在输入框里，可能没发出去）'));
       // 发出去之后再压一小会儿：让 GPT 真正开始回答，避免紧接着开录把答话录进去
       await sleep(INJECT_POST_WAIT_MS);
       return cleared;
     } finally {
-      S.injecting = false;
+      if (activePrompt === job) activePrompt = null;
     }
   }
 
   /** 等输入框出现（新会话刚加载时它比别的东西晚一步）。 */
-  async function waitForComposer(timeoutMs) {
+  async function waitForComposer(timeoutMs, isCurrent) {
     const deadline = now() + Math.max(500, Number(timeoutMs) || 0);
-    for (;;) {
-      const pm = document.querySelector(COMPOSER_SELECTOR)
-        || document.querySelector('[contenteditable="true"]');
+    while (isCurrent()) {
+      const pm = gemini ? gemini.composer() : chatgptComposer();
       if (pm) return pm;
       if (now() >= deadline) return null;
       await sleep(120);
     }
+    return null;
   }
 
   /** 检测到上下文满之后的整套动作：抢救未发送段 → 跳新会话 → 记冷却。 */
   function jumpToNewSession() {
     if (S.pending) rescuePendingSegment();
     log('warn', '检测到上下文已满，自动跳转新会话');
-    const ok = openNewChat();
-    if (!ok) log('error', '跳转新会话失败：既没有「新聊天」入口，也无法改写地址');
     S.jumpedAt = now();
     S.limitSuspectAt = 0;
     S.limitSuspectCount = 0;
     S.pending = null;
     S.segment = null;
+    expectedNewChat = true;
+    if (!openNewChat()) {
+      expectedNewChat = false;
+      log('error', '跳转新会话失败：既没有「新聊天」入口，也无法改写地址');
+    }
+    syncRecordingRoute();
     if (S.running) setState('idle');
   }
 
@@ -1930,10 +2043,79 @@
     jumpToNewSession();
   }
 
-  // 页面路由变化（切会话）时重置并上报
+  function syncRecordingRoute(navigationType) {
+    const path = location.pathname;
+    if (path === recordingPath) return;
+    const manualNavigation = navigationType === 'traverse' ||
+      (openChatIntent?.path === path && now() - openChatIntent.at <= SEND_CLEAR_WAIT_MS);
+    const firstSubmission = isNewChatUrl(recordingPath) && conversationIdFromHref(location.href) &&
+      rootSubmissionAt && now() - rootSubmissionAt <= SEND_CLEAR_WAIT_MS && !manualNavigation;
+    // ChatGPT may briefly put its optimistic conversation ID in the URL before
+    // replacing it with the server ID. Only a local ID created by our own send qualifies.
+    const provisionalResolved = !gemini && ownedProvisionalPath === recordingPath &&
+      (!navigationType || navigationType === 'replace') && !manualNavigation &&
+      /^\/c\/[a-f0-9-]{36}$/i.test(path);
+    const continuedJump = S.running && expectedNewChat && isNewChatUrl(location.href) &&
+      now() - S.jumpedAt < JUMP_COOLDOWN_MS && !manualNavigation;
+    const oldPath = recordingPath;
+    recordingPath = path;
+    rootSubmissionAt = 0;
+    openChatIntent = null;
+    expectedNewChat = false;
+    pageStartupAllowed = false;
+    ownedProvisionalPath = '';
+    if (firstSubmission) {
+      if (!gemini && /^\/c\/local-chatgpt(?:%3a|:)[a-f0-9-]+$/i.test(path)) ownedProvisionalPath = path;
+      return;
+    }
+    if (provisionalResolved) {
+      migrateRootQueueJobs(new URL(oldPath, location.href).href, location.href, true);
+      return;
+    }
+
+    routeMic = { pending: 0 };
+    try { S.sourceNode?.disconnect(); } catch { /* 忽略 */ }
+    try { S.analyser?.disconnect(); } catch { /* 忽略 */ }
+    S.sourceNode = null;
+    S.analyser = null;
+    S.buffer = null;
+    S.micReadyAt = 0;
+    S.zeroRunSince = 0;
+    S.micError = '';
+    S.nextStartAt = 0;
+    S.injectAt = 0;
+    S.injectedText = '';
+    S.limitSuspectAt = 0;
+    S.limitSuspectCount = 0;
+    cancelPromptWork();
+    if (!continuedJump) {
+      S.jumpedAt = 0;
+      stopRecording('会话已切换，自动听写已停止');
+      return;
+    }
+
+    activeRun = {};
+    S.sessionStart = now();
+    S.segmentIndex = 0;
+    S.pendingComposerText = '';
+    setState('waiting');
+    queuePromptInjection('上下文已满，进入空白新会话');
+  }
+
+  // 在第一页的发送仍等待地址更新时，用户也可能从侧栏打开另一场聊天。
+  document.addEventListener('click', (event) => {
+    if (!event.isTrusted || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    const link = event.target?.closest?.('a[href]');
+    if (link?.origin !== location.origin || (link.target && link.target !== '_self')) return;
+    openChatIntent = { path: link.pathname, at: now() };
+  }, true);
+  window.navigation?.addEventListener('currententrychange', (event) => syncRecordingRoute(event.navigationType));
+
+  // 落盘队列保留自己的路由迁移和冻结规则。
   let lastHref = location.href;
   S.lastConversationId = conversationIdFromHref(lastHref);
   setInterval(() => {
+    syncRecordingRoute();
     if (location.href !== lastHref) {
       const previousHref = lastHref;
       lastHref = location.href;
@@ -1955,41 +2137,7 @@
       if (conversationChanged) {
         // 旧会话的轮次再也匹配不上了：冻住它们，别每 1.5 秒空转扫描
         freezeForeignQueueJobs(currentRoute);
-        // 切走之前先抢救没发出去的段；救不下来就明确告警，不静默丢弃
-        if (S.running && S.state !== 'off') {
-          rescuePendingSegment();
-          // 新会话 = 新文件：从头编号，否则内容会继续写进旧文件名
-          S.sessionStart = now();
-          S.segmentIndex = 0;
-          S.pending = null;
-          S.segment = null;
-          if (S.state !== 'off') setState('idle');
-          log('info', '已跟随新会话，落盘改用新文件');
-        } else {
-          S.pending = null;
-          S.segment = null;
-        }
-      } else if (!firstChatTransition && S.running && S.state !== 'off') {
-        log('warn', '页面切换了会话，重新开始');
-        S.segment = null;
-        S.pending = null;
-        setState('idle');
       }
-
-      /*
-       * 进入新会话后自动注入任务提示词。
-       *
-       * 关键：**新会话是在「/」这个空白页开始的**，那里还没有 /c/<id>。
-       * 以前只认 / → /c/<id> 这一跳，可那一跳是"我们自己发出的第一段"造成的，
-       * 于是提示词永远慢一步：先开录、录完发出去，才轮到这个跳转触发注入。
-       * 用户看到的就是"新会话第一句没有记忆提醒，第二轮才冒出来"。
-       * 现在改成两个真正的新会话时机：①从某个会话退回空白页 ②会话与会话之间切换。
-       * 单纯 / → /c/<id>（自己发第一段造成的）不再当成新会话。
-       */
-      const arrivedAtRoot = !currentId && !!previousId;
-      const switchedConversation = !!currentId && !!previousId && previousId !== currentId;
-      if (arrivedAtRoot) queuePromptInjection('回到空白新会话');
-      else if (switchedConversation) queuePromptInjection('切换到新会话');
 
       postStatus();
     }
@@ -2003,12 +2151,13 @@
    * 都被动带上了 autoStart:true，光看 autoStart 会让老用户升级后照样自己开录。
    */
   setTimeout(() => {
-    if (S.settings.autoStart && S.settings.autoStartPreferenceSet === true && !S.running) {
-      S.autoStarted = true;
-      api.start('自动开始');
+    syncRecordingRoute();
+    if (pageStartupAllowed && document.visibilityState !== 'hidden' && S.settings.autoStart && S.settings.autoStartPreferenceSet === true) {
+      api.start('自动开始', true);
     }
   }, 5000);
 
+  loop();
   post('ready', { version: S.version });
   log('info', '页面探针已就绪');
 })();

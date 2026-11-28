@@ -1,10 +1,12 @@
 package org.gptdictation.assistant;
 
 import android.accessibilityservice.AccessibilityService;
+import android.graphics.Point;
 import android.graphics.PixelFormat;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.SystemClock;
+import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
@@ -65,7 +67,7 @@ final class FloatingControl {
     private WindowManager.LayoutParams bubbleParams;
     private TextView bubbleText;
     private View panel;
-    private boolean attached;
+    private boolean attachFailureLogged;
 
     private float downX, downY;
     private int startX, startY;
@@ -81,25 +83,41 @@ final class FloatingControl {
     }
 
     void show() {
-        if (attached) return;
-        bubble = buildBubble();
-        bubbleParams = bubbleParams();
         try {
+            if (bubble != null && bubble.isAttachedToWindow()) {
+                if (clampToScreen()) wm.updateViewLayout(bubble, bubbleParams);
+                return;
+            }
+            removeBubble();
+            if (bubbleParams == null) bubbleParams = bubbleParams();
+            clampToScreen();
+            bubble = buildBubble();
             wm.addView(bubble, bubbleParams);
-            attached = true;
             refresh();
+            attachFailureLogged = false;
         } catch (RuntimeException e) {
-            bubble = null; bubbleParams = null;
+            removeBubble();
+            if (!attachFailureLogged) {
+                Log.w("DictationOverlay", "Cannot attach floating control; will retry", e);
+                attachFailureLogged = true;
+            }
         }
     }
 
     void hide() {
+        removeBubble();
+        bubbleParams = null;
+        attachFailureLogged = false;
+    }
+
+    private void removeBubble() {
         handler.removeCallbacksAndMessages(null);
         removePanel();
         if (bubble != null) {
-            try { wm.removeView(bubble); } catch (RuntimeException ignored) { }
+            try { wm.removeViewImmediate(bubble); } catch (RuntimeException ignored) { }
         }
-        bubble = null; bubbleParams = null; bubbleText = null; attached = false;
+        bubble = null;
+        bubbleText = null;
     }
 
     void refresh() {
@@ -149,7 +167,10 @@ final class FloatingControl {
                 if (dragging) {
                     bubbleParams.x = startX + (int) dx;
                     bubbleParams.y = startY + (int) dy;
-                    try { wm.updateViewLayout(bubble, bubbleParams); } catch (RuntimeException ignored) { }
+                    try {
+                        clampToScreen();
+                        wm.updateViewLayout(bubble, bubbleParams);
+                    } catch (RuntimeException ignored) { }
                 }
                 return true;
             }
@@ -332,6 +353,17 @@ final class FloatingControl {
         p.x = dp(12);
         p.y = dp(140);
         return p;
+    }
+
+    private boolean clampToScreen() {
+        Point screen = new Point();
+        wm.getDefaultDisplay().getSize(screen);
+        int x = Math.max(0, Math.min(bubbleParams.x, screen.x - bubbleParams.width));
+        int y = Math.max(0, Math.min(bubbleParams.y, screen.y - bubbleParams.height));
+        if (x == bubbleParams.x && y == bubbleParams.y) return false;
+        bubbleParams.x = x;
+        bubbleParams.y = y;
+        return true;
     }
 
     private WindowManager.LayoutParams panelParams() {

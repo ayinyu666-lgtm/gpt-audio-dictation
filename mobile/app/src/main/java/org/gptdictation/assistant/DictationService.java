@@ -1,6 +1,8 @@
 package org.gptdictation.assistant;
 
 import android.accessibilityservice.AccessibilityService;
+import android.accessibilityservice.AccessibilityServiceInfo;
+import android.accessibilityservice.GestureDescription;
 import android.app.KeyguardManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -12,13 +14,16 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ApplicationInfo;
 import android.graphics.Rect;
+import android.graphics.Path;
 import android.graphics.Point;
 import android.os.Build;
 import android.os.Handler;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.util.Log;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
 import android.view.WindowManager;
 import java.util.Arrays;
 import java.util.ArrayDeque;
@@ -30,6 +35,8 @@ import java.security.SecureRandom;
 public final class DictationService extends AccessibilityService {
     private static final String GPT = "com.openai.chatgpt";
     private static final String STOP = "org.gptdictation.assistant.STOP";
+    private static final String TAG = "DictationService";
+    private static final int STATUS_NOTIFICATION_ID = 1;
     private static final long TRANSITION_TIMEOUT = 20000;
     /**
      * Waiting for the voice entry to come back after a submit. This covers ChatGPT's
@@ -96,6 +103,12 @@ public final class DictationService extends AccessibilityService {
     private final Diagnostics diagnostics = new Diagnostics();
     private final VisualCropTracker cropTracker = new VisualCropTracker();
     private State state = State.IDLE;
+    private DictationProvider provider = DictationProvider.CHATGPT;
+    private GeminiSessionPrompt.Language geminiLanguage = GeminiSessionPrompt.Language.CHINESE;
+    private int namingWindowId = -1;
+    private int geminiActivityWindowId = -1;
+    private int otherGoogleActivityWindowId = -1;
+    private long lastGeminiResourceTrace;
     private long deadline, recordUntil, missingSince, incompleteSince = -1;
     private int duration, segment;
     private boolean inTick;
@@ -120,6 +133,10 @@ public final class DictationService extends AccessibilityService {
     /** Elapsed time of the last touch that landed on our own bubble. */
     private volatile long overlayTouchedAt;
     private FloatingControl floating;
+    private boolean connected;
+    private boolean recoveryAvailable;
+    private long lastRunCheckpointAt;
+    private final Runnable maintainOverlay = this::maintainOverlay;
     /** Settings used for the next start; the floating panel edits these. */
     private RecordingSettings settings = RecordingSettings.defaults();
     private boolean receiverRegistered;
@@ -129,6 +146,8 @@ public final class DictationService extends AccessibilityService {
     private final SessionNamingPolicy.Gate sessionNamingGate = new SessionNamingPolicy.Gate();
     /** Set while the naming message is being typed and sent. */
     private boolean namingInFlight;
+    /** A naming callback that became due during a floating-control pause. */
+    private int deferredNamingAttempt;
     /** Exact text inserted by our naming initializer; used to bind its delayed click. */
     private String pendingNamingText;
     /** Prevents the generic leftover-draft submitter from resending our initializer. */
@@ -151,8 +170,6 @@ public final class DictationService extends AccessibilityService {
     /** When the run entered the suspended state, so timers can be shifted on return. */
     private long suspendedAt;
     private int connectCount;
-    /** True only while the system is tearing the service down. */
-    private boolean tearingDown;
 
     // ---- environment learning -------------------------------------------------
     /** Collects activity during the first ten seconds of a run (and on demand). */
@@ -206,6 +223,8 @@ public final class DictationService extends AccessibilityService {
 
 
     private FrameSource waveformCapture;
+    private WaveformCapture accessibilityCapture;
+    private long attemptedProjectionSession;
 
     /**
      * Which frame source this service talks to.
@@ -215,9 +234,26 @@ public final class DictationService extends AccessibilityService {
      * instance. Otherwise the accessibility screenshot path stays the source, exactly as
      * before.
      */
-    private FrameSource newFrameSource() {
-        if (ProjectionCapture.isRunning() && ProjectionCapture.isHealthy()) return ProjectionCapture.get();
-        return new WaveformCapture(this);
+    private void selectFrameSource() {
+        attemptedProjectionSession = 0;
+        long session = ProjectionCapture.activeSession();
+        if (session != 0 && ProjectionCapture.isHealthy()) {
+            useProjection(session);
+        } else {
+            useAccessibilityCapture();
+        }
+    }
+
+    private void useProjection(long session) {
+        attemptedProjectionSession = session;
+        waveformCapture = ProjectionCapture.get();
+        WaveformSamplingPolicy.setSourceScale(ProjectionCapture.SCALE);
+    }
+
+    private void useAccessibilityCapture() {
+        if (accessibilityCapture == null) accessibilityCapture = new WaveformCapture(this);
+        waveformCapture = accessibilityCapture;
+        WaveformSamplingPolicy.setSourceScale(1.0f);
     }
     /** Decides the screenshot cadence from whether the room currently has sound. */
     private final AdaptiveSamplingPolicy sampling = new AdaptiveSamplingPolicy();
@@ -264,8 +300,12 @@ public final class DictationService extends AccessibilityService {
     private String waveformStatus;
     private final BroadcastReceiver receiver = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
-            if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) pause("屏幕关闭，已暂停；请检查当前录音");
-            else if (STOP.equals(intent.getAction())) pause("已停止；当前录音由你处理");
+            if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
+                if (state != State.IDLE) pause("屏幕关闭，已暂停；请检查当前录音");
+                else ProjectionService.stop(DictationService.this);
+            } else if (STOP.equals(intent.getAction())) {
+                stop("已停止；当前录音由你处理");
+            }
         }
     };
 
@@ -330,17 +370,21 @@ public final class DictationService extends AccessibilityService {
             service.handler.post(() -> callback.accept(text));
         }, "microphone-probe").start();
     }
-    public static void stop(String why) { if (instance != null) instance.pause(why); else message = why; }
+    public static void stop(String why) {
+        if (instance != null) instance.endRun(why, false);
+        else message = why;
+    }
 
     @Override protected void onServiceConnected() {
+        connected = true;
         instance = this;
-        if (waveformCapture == null) waveformCapture = newFrameSource();
         IntentFilter filter = new IntentFilter(); filter.addAction(STOP); filter.addAction(Intent.ACTION_SCREEN_OFF);
         if (!receiverRegistered) {
             if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED); else registerReceiver(receiver, filter);
             receiverRegistered = true;
         }
         ((NotificationManager)getSystemService(NOTIFICATION_SERVICE)).createNotificationChannel(new NotificationChannel("dictation", "听写助手状态", NotificationManager.IMPORTANCE_LOW));
+        clearStatusNotification();
         settings = loadSettings();
         if (floating == null) {
             floating = new FloatingControl(this, new FloatingControl.Host() {
@@ -364,20 +408,16 @@ public final class DictationService extends AccessibilityService {
                 }
             });
         }
-        // The bubble is an in-use indicator, not a permanent fixture. Show it only when a
-        // run is actually live; an idle assistant must leave the screen untouched.
-        if (floating != null && (state != State.IDLE || wantsRun())) {
-            floating.show(); floating.refresh();
+        if (state == State.IDLE) {
+            recoveryAvailable = wantsRun();
+            provider = selectedProvider();
         }
+        maintainOverlay();
         if (DEBUG_VISIBILITY) { diagBuf.append("CONNECT #").append(++connectCount).append(" state=").append(state).append('\n'); flushDiag(); }
-        // A reconnect must not relabel a run that is already under way: the notification
-        // is the only status the user sees, and "服务已连接" while recording is a lie.
-        // A reconnect is not a run. Restoring the run here made every service rebind start a
-        // fresh run and put the bubble back on screen, so a flapping binding turned into a
-        // bubble that kept appearing and disappearing. The user starts runs; the service only
-        // reports that it is connected.
-        if (state != State.IDLE) update("服务已重连；运行继续");
-        else update("服务已连接；可在助手中开始");
+        if (state == State.IDLE) {
+            update(recoveryAvailable ? "无障碍服务已重连；请检查当前录音，点悬浮窗重新开始"
+                    : "服务已连接；可在助手中开始");
+        }
     }
 
     private RecordingSettings loadSettings() {
@@ -389,13 +429,50 @@ public final class DictationService extends AccessibilityService {
                 p.getInt("noise_ignore", RecordingSettings.DEFAULT_NOISE_IGNORE));
     }
 
-    /**
-     * Bubble label. Three states in total, two of them visible on the bubble: not running
-     * means no bubble at all, and a live run shows 录音中 unless the user parked it, which
-     * reads 暂停中.
-     */
-    private String overlayLabel() {
-        return OverlayStatus.label(state != State.IDLE, softPaused);
+    private void maintainOverlay() {
+        handler.removeCallbacks(maintainOverlay);
+        if (!connected || floating == null) return;
+        if (state == State.IDLE && recoveryAvailable && !wantsRun()) recoveryAvailable = false;
+        if (state == State.IDLE && !recoveryAvailable) {
+            floating.hide();
+            clearStatusNotification();
+            return;
+        }
+        boolean visible = targetInForeground();
+        if (visible) floating.show();
+        else floating.hide();
+        refreshStatusNotification(visible);
+        long now = SystemClock.elapsedRealtime();
+        if (state != State.IDLE && visible && !softPaused && now - lastRunCheckpointAt >= 60_000) {
+            setWantsRun(true);
+        }
+        handler.postDelayed(maintainOverlay, 1200);
+    }
+
+    private boolean targetInForeground() {
+        PowerManager power = (PowerManager) getSystemService(POWER_SERVICE);
+        KeyguardManager lock = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
+        if (!power.isInteractive() || lock.isKeyguardLocked()) return false;
+        try {
+            List<AccessibilityWindowInfo> visible = windows();
+            if (visible != null) {
+                for (AccessibilityWindowInfo window : visible) {
+                    if (window == null || window.getType() != AccessibilityWindowInfo.TYPE_APPLICATION
+                            || !window.isFocused()) continue;
+                    AccessibilityNodeInfo root = window.getRoot();
+                    if (root != null) return matchesPresentationTarget(root);
+                }
+            }
+            return matchesPresentationTarget(getRootInActiveWindow());
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    private boolean matchesPresentationTarget(AccessibilityNodeInfo root) {
+        if (root == null || !provider.matchesWindowPackage(root.getPackageName())) return false;
+        return provider == DictationProvider.CHATGPT || (canReadGeminiRoot(root)
+                && (root.getWindowId() == geminiActivityWindowId || GeminiAccessibility.scan(root).surface));
     }
 
     /**
@@ -411,12 +488,26 @@ public final class DictationService extends AccessibilityService {
             softPauseRun();
             return;
         }
+        if (probeRunning) {
+            update("麦克风测试尚未结束，请稍后再开始");
+            return;
+        }
         pausePreference = settings.pauseBias;
         if (!begin(settings.maxDurationSeconds)) {
             update("无法开始，请检查设置");
         } else {
-            Intent launch = getPackageManager().getLaunchIntentForPackage(GPT);
-            if (launch != null) { launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); startActivity(launch); }
+            Intent launch = getPackageManager().getLaunchIntentForPackage(provider.launchPackage);
+            if (launch != null) {
+                try {
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(launch);
+                } catch (android.content.ActivityNotFoundException | SecurityException e) {
+                    Log.w(TAG, "Cannot open " + provider.displayName + " from the floating control", e);
+                    pause("无法打开 " + provider.displayName + "，已暂停");
+                }
+            } else {
+                pause("未找到 " + provider.displayName + "，已暂停");
+            }
         }
         if (floating != null) floating.refresh();
     }
@@ -530,6 +621,7 @@ public final class DictationService extends AccessibilityService {
     }
 
     private void setWantsRun(boolean on) {
+        lastRunCheckpointAt = on ? SystemClock.elapsedRealtime() : 0;
         getSharedPreferences("settings", 0).edit()
                 .putBoolean(KEY_RUN, on)
                 .putLong(KEY_RUN_AT, on ? System.currentTimeMillis() : 0)
@@ -546,6 +638,7 @@ public final class DictationService extends AccessibilityService {
         if (kick != null) handler.removeCallbacks(kick);
         if (watchdog != null) handler.removeCallbacks(watchdog);
         abandonCapture(); recordingReady = false;
+        ProjectionService.stop(this);
         if (floating != null) floating.refresh();
         update("已暂停；点悬浮窗继续");
     }
@@ -553,12 +646,15 @@ public final class DictationService extends AccessibilityService {
     /** Continue a parked run with the timers shifted by the time spent parked. */
     private void softResumeRun() {
         if (!softPaused) return;
-        long parked = SystemClock.elapsedRealtime() - softPausedAt;
+        long now = SystemClock.elapsedRealtime();
+        long parked = now - softPausedAt;
         if (parked > 0) {
             if (deadline > 0) deadline += parked;
             if (recordUntil > 0) recordUntil += parked;
         }
         softPaused = false; softPausedAt = 0;
+        freezeDetector.reset();
+        freezeDetector.observe(now);
         abandonCapture(); recordingReady = false; lastCaptureAt = 0;
         recordingGuard.reset(); cropTracker.resetSession();
         if (detector != null) detector.resetDecisionOnly();
@@ -566,6 +662,11 @@ public final class DictationService extends AccessibilityService {
         segmentVisualActiveMs = 0; lastWaveform = null; lastWaveformAt = 0;
         if (floating != null) floating.refresh();
         update("已继续；录音照常进行");
+        if (deferredNamingAttempt != 0) {
+            int attempt = deferredNamingAttempt;
+            deferredNamingAttempt = 0;
+            scheduleNamingSend(attempt, 0);
+        }
         if (loop != null) handler.post(loop);
         else begin(settings.maxDurationSeconds);
         if (watchdog != null) { handler.removeCallbacks(watchdog); handler.postDelayed(watchdog, WATCHDOG_PERIOD_MS); }
@@ -579,7 +680,13 @@ public final class DictationService extends AccessibilityService {
         // at connection time, so changing "噪音忽略" appeared to do nothing until the
         // accessibility service was restarted.
         settings = loadSettings();
+        provider = selectedProvider();
+        updateProviderAccessibilityFlags();
+        if (provider == DictationProvider.GEMINI) ProjectionService.stop(this);
+        geminiLanguage = GeminiSessionPrompt.Language.fromSetting(
+                prefs().getString(GeminiSessionPrompt.PREF_LANGUAGE, null));
         abandonCapture(); cropTracker.resetSession();
+        if (provider == DictationProvider.CHATGPT) selectFrameSource();
         final int run = ++generation;
         loop = new Runnable() { @Override public void run() {
             /*
@@ -634,6 +741,9 @@ public final class DictationService extends AccessibilityService {
         tickWatchdog.reset(SystemClock.elapsedRealtime());
         duration = seconds; segment = 0; missingSince = 0; incompleteSince = -1; windowId = -1; suspended = false; manualTouchAt = 0;
         sessionNamingGate.reset(); namingInFlight = false; pendingNamingText = null; namingTextForRun = null;
+        namingWindowId = -1;
+        lastGeminiResourceTrace = 0;
+        deferredNamingAttempt = 0;
         lastGptRootAt = SystemClock.elapsedRealtime();
         lastDraftSubmitAt = 0; waitingSince = 0; suspendedAt = 0;
         softPaused = false; softPausedAt = 0;
@@ -665,13 +775,14 @@ public final class DictationService extends AccessibilityService {
         diagnostics.close();
         if ((getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0 && getSharedPreferences("settings", 0).getBoolean("diagnostics", false)) diagnostics.start(this);
         state = State.ARMED; deadline = SystemClock.elapsedRealtime() + 60000;
+        recoveryAvailable = false;
         setWantsRun(true);
         learnSession = new EnvLearnSession();
         learnResult = null; observedPauseMs = 0;
         envWindow.clear(); envSwitchStreak = 0; envFramesSinceCheck = 0;
         seedFromStore();
-        if (floating != null) { floating.show(); floating.refresh(); }
-        update("等待 ChatGPT 前台；请保持亮屏（60 秒内）"); handler.post(loop);
+        maintainOverlay();
+        update("等待 " + provider.displayName + " 前台；请保持亮屏（60 秒内）"); handler.post(loop);
         if (watchdog != null) { handler.removeCallbacks(watchdog); handler.postDelayed(watchdog, WATCHDOG_PERIOD_MS); }
         return true;
     }
@@ -706,7 +817,11 @@ public final class DictationService extends AccessibilityService {
         cropTracker.resetSegment(); segmentVisualActiveMs = 0;
         if (adaptivePause != null) adaptivePause.beginSegment();
         waveformStatus = null;
-        showWaveformStatus(visualPauseFeasible ? "停顿检测准备中" : "本段时长较短，停顿检测可能来不及；最长时长兜底");
+        if (provider == DictationProvider.GEMINI) {
+            showWaveformStatus("Gemini 按最长时长自动发送，也可以手动发送");
+        } else {
+            showWaveformStatus(visualPauseFeasible ? "停顿检测准备中" : "本段时长较短，停顿检测可能来不及；最长时长兜底");
+        }
         if (adopted) update("已接管正在进行的录音；从此刻开始计时");
     }
     // ------------------------------------------------------------- environment learning
@@ -716,6 +831,26 @@ public final class DictationService extends AccessibilityService {
 
     private android.content.SharedPreferences prefs() { return getSharedPreferences("settings", 0); }
 
+    private DictationProvider selectedProvider() {
+        return DictationProvider.fromSetting(prefs().getString(DictationProvider.PREF_PROVIDER, null));
+    }
+
+    private void updateProviderAccessibilityFlags() {
+        AccessibilityServiceInfo info = getServiceInfo();
+        if (info == null) return;
+        int include = AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS;
+        int flags = provider == DictationProvider.GEMINI ? info.flags | include : info.flags & ~include;
+        if (info.flags != flags) {
+            info.flags = flags;
+            setServiceInfo(info);
+            windowCache = null;
+        }
+    }
+
+    private static String environmentKey(DictationProvider provider, String key) {
+        return provider == DictationProvider.GEMINI ? "gemini_" + key : key;
+    }
+
     /**
      * Seed the detector from the levels learned on previous runs.
      *
@@ -724,7 +859,7 @@ public final class DictationService extends AccessibilityService {
      * detection impossible on a fifteen-second segment.
      */
     private void seedFromStore() {
-        String last = prefs().getString(KEY_ENV_LAST, null);
+        String last = prefs().getString(environmentKey(provider, KEY_ENV_LAST), null);
         EnvProfile.Env env = last == null ? null : EnvProfile.Env.byName(last);
         if (DEBUG_VISIBILITY) {
             diagBuf.append("  seedFromStore last=").append(last)
@@ -733,7 +868,7 @@ public final class DictationService extends AccessibilityService {
         }
         if (env == null) { envDescription = "未识别（本轮学习）"; return; }
         java.util.List<EnvProfile.Summary> list =
-                EnvProfile.decode(prefs().getString(KEY_ENV_PREFIX + env.name(), ""));
+                EnvProfile.decode(prefs().getString(environmentKey(provider, KEY_ENV_PREFIX + env.name()), ""));
         double quiet = EnvProfile.weightedMedian(list, false);
         double speech = EnvProfile.weightedMedian(list, true);
         if (Double.isNaN(quiet) || Double.isNaN(speech) || speech <= quiet) {
@@ -817,7 +952,7 @@ public final class DictationService extends AccessibilityService {
     /** Adopt stored levels for an environment, if any are good enough to use. */
     private void applyStoredPrior(EnvProfile.Env env) {
         java.util.List<EnvProfile.Summary> list =
-                EnvProfile.decode(prefs().getString(KEY_ENV_PREFIX + env.name(), ""));
+                EnvProfile.decode(prefs().getString(environmentKey(provider, KEY_ENV_PREFIX + env.name()), ""));
         double quiet = EnvProfile.weightedMedian(list, false);
         double speech = EnvProfile.weightedMedian(list, true);
         if (detector != null && !Double.isNaN(quiet) && !Double.isNaN(speech) && speech > quiet) {
@@ -829,14 +964,14 @@ public final class DictationService extends AccessibilityService {
     private void storeSummary(EnvLearnSession.Result result, long now, double weight) {
         EnvProfile.Env env = result.env;
         java.util.List<EnvProfile.Summary> list =
-                EnvProfile.decode(prefs().getString(KEY_ENV_PREFIX + env.name(), ""));
+                EnvProfile.decode(prefs().getString(environmentKey(provider, KEY_ENV_PREFIX + env.name()), ""));
         EnvProfile.Summary summary = new EnvProfile.Summary(
                 env, result.quiet, result.speech, observedPauseMs, result.frames, now, weight,
                 result.shareBar);
         list = EnvProfile.add(list, summary);
         prefs().edit()
-                .putString(KEY_ENV_PREFIX + env.name(), EnvProfile.encode(list))
-                .putString(KEY_ENV_LAST, env.name())
+                .putString(environmentKey(provider, KEY_ENV_PREFIX + env.name()), EnvProfile.encode(list))
+                .putString(environmentKey(provider, KEY_ENV_LAST), env.name())
                 .apply();
         currentEnv = env;
         envDescription = env.label;
@@ -852,7 +987,7 @@ public final class DictationService extends AccessibilityService {
 
     /** Manual "learn this environment now" from the settings screen. */
     public static boolean requestEnvironmentLearning() {
-        if (instance == null || instance.state == State.IDLE) return false;
+        if (instance == null || instance.state == State.IDLE || instance.provider == DictationProvider.GEMINI) return false;
         instance.startManualLearning();
         return true;
     }
@@ -877,10 +1012,11 @@ public final class DictationService extends AccessibilityService {
     /** How many stored runs exist for each environment, for the settings screen. */
     public static String learnedRounds() {
         if (instance == null) return "";
+        DictationProvider provider = instance.state == State.IDLE ? instance.selectedProvider() : instance.provider;
         StringBuilder b = new StringBuilder();
         for (EnvProfile.Env env : EnvProfile.Env.values()) {
             java.util.List<EnvProfile.Summary> list =
-                    EnvProfile.decode(instance.prefs().getString(KEY_ENV_PREFIX + env.name(), ""));
+                    EnvProfile.decode(instance.prefs().getString(environmentKey(provider, KEY_ENV_PREFIX + env.name()), ""));
             if (list.isEmpty()) continue;
             if (b.length() > 0) b.append(" · ");
             b.append(env.label).append(' ').append(list.size());
@@ -889,12 +1025,19 @@ public final class DictationService extends AccessibilityService {
     }
 
     private void pause(String reason) {
+        endRun(reason, state != State.IDLE || recoveryAvailable);
+    }
+
+    private void endRun(String reason, boolean recoverable) {
         diagBuf.append("PAUSE ").append(reason).append('\n'); flushDiag();
-        if (!tearingDown) setWantsRun(false);
+        recoveryAvailable = recoverable;
+        setWantsRun(recoverable);
         diagnostics.marker("pause", false); diagnostics.close();
         abandonCapture();
+        ProjectionService.stop(this);
         micProbe.stop();
         state = State.IDLE; generation++; suspended = false; manualTouchAt = 0; namingInFlight = false;
+        pendingNamingText = null; deferredNamingAttempt = 0;
         softPaused = false; softPausedAt = 0;
         if (loop != null) handler.removeCallbacks(loop);
         if (kick != null) handler.removeCallbacks(kick);
@@ -902,28 +1045,60 @@ public final class DictationService extends AccessibilityService {
         if (detector != null) detector.reset(); detector = null;
         if (adaptivePause != null) adaptivePause.reset(); adaptivePause = null;
         lastWaveform = null; cropTracker.resetSession();
-        update(reason);
+        update(recoverable && connected ? reason + "；点悬浮窗重新开始" : reason);
         finishEnvironmentLearning();
-        // Idle means nothing to show: take the bubble away until the user starts again.
-        if (!tearingDown && floating != null) floating.hide();
+        maintainOverlay();
     }
     private void update(String text) {
         message = text;
         if (floating != null) floating.refresh();
+        if (state == State.IDLE || softPaused || suspended) clearStatusNotification();
+    }
+
+    private String notifiedText;
+
+    private void clearStatusNotification() {
+        ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).cancel(STATUS_NOTIFICATION_ID);
+        notifiedText = null;
+    }
+
+    private void refreshStatusNotification(boolean targetVisible) {
+        if (!targetVisible || state == State.IDLE || suspended || softPaused) {
+            if (notifiedText != null) clearStatusNotification();
+            return;
+        }
+        String text = message;
+        if (text.equals(notifiedText)) return;
         Intent open = new Intent(this, MainActivity.class);
         PendingIntent content = PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Intent stop = new Intent(STOP).setPackage(getPackageName());
         PendingIntent action = PendingIntent.getBroadcast(this, 1, stop, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        Notification.Builder builder = new Notification.Builder(this, "dictation").setSmallIcon(android.R.drawable.ic_btn_speak_now).setContentTitle("听写助手").setContentText(text).setStyle(new Notification.BigTextStyle().bigText(text)).setContentIntent(content).setOnlyAlertOnce(true).setOngoing(state != State.IDLE);
-        if (state != State.IDLE) builder.addAction(new Notification.Action.Builder(null, "停止", action).build());
-        try { ((NotificationManager)getSystemService(NOTIFICATION_SERVICE)).notify(1, builder.build()); } catch (SecurityException ignored) { }
+        Notification.Builder builder = new Notification.Builder(this, "dictation").setSmallIcon(android.R.drawable.ic_btn_speak_now).setContentTitle("听写助手").setContentText(text).setStyle(new Notification.BigTextStyle().bigText(text)).setContentIntent(content).setOnlyAlertOnce(true).setOngoing(true);
+        builder.addAction(new Notification.Action.Builder(null, "停止", action).build());
+        try {
+            ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).notify(STATUS_NOTIFICATION_ID, builder.build());
+            notifiedText = text;
+        } catch (SecurityException ignored) { }
     }
     @Override public void onAccessibilityEvent(AccessibilityEvent event) {
+        if (!connected) return;
         diagnostics.event(event, state.name(), segment);
+        if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                && DictationProvider.GEMINI.matchesWindowPackage(event.getPackageName())) {
+            if (GeminiAccessibility.isConversationActivity(event.getPackageName(), event.getClassName())) {
+                geminiActivityWindowId = event.getWindowId();
+                otherGoogleActivityWindowId = -1;
+            } else if (event.getClassName() != null) {
+                String activity = event.getClassName().toString();
+                if (activity.startsWith("com.google.") && activity.endsWith("Activity")) {
+                    otherGoogleActivityWindowId = event.getWindowId();
+                }
+            }
+        }
         // This service is registered for window/touch events globally. Without this
         // filter, swiping in any other app would be treated as "the user touched
         // ChatGPT" and silently pause a good recording.
-        if (event.getPackageName() == null || !GPT.contentEquals(event.getPackageName())) return;
+        if (!provider.matchesWindowPackage(event.getPackageName())) return;
         if (state != State.IDLE && state != State.ARMED && event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             abandonCapture(); contextResetPending = true;
             if (state == State.RECORDING) resetVisualContext(SystemClock.elapsedRealtime());
@@ -951,24 +1126,34 @@ public final class DictationService extends AccessibilityService {
             }
         }
     }
-    @Override public void onInterrupt() { pause("无障碍服务中断，已暂停"); }
+    @Override public void onInterrupt() {
+        if (state != State.IDLE) pause("无障碍服务中断，已暂停；请检查当前录音");
+    }
+    @Override public boolean onUnbind(Intent intent) {
+        disconnect();
+        return super.onUnbind(intent);
+    }
     @Override public void onDestroy() {
-        tearingDown = true;
+        disconnect();
+        super.onDestroy();
+    }
+
+    private void disconnect() {
+        if (!connected) return;
+        connected = false;
+        handler.removeCallbacks(maintainOverlay);
+        clearStatusNotification();
         if (floating != null) { floating.hide(); floating = null; }
         pause("无障碍服务已断开");
-        // Stop the screenshot decode thread; leaving it alive would leak a looper per
-        // service reconnect. A projection-backed source is owned by ProjectionService and
-        // survives this service, so it must never be shut down from here.
-        if (waveformCapture != null) {
-            if (waveformCapture instanceof WaveformCapture) waveformCapture.shutdown();
-            waveformCapture = null;
-        }
-        tearingDown = false;
+        // Stop the screenshot decode thread; leaving it alive would leak a looper per reconnect.
+        if (accessibilityCapture != null) accessibilityCapture.shutdown();
+        accessibilityCapture = null;
+        waveformCapture = null;
         if (receiverRegistered) {
             try { unregisterReceiver(receiver); } catch (IllegalArgumentException ignored) { }
             receiverRegistered = false;
         }
-        instance = null; super.onDestroy();
+        if (instance == this) instance = null;
     }
 
     /** Which frame source is in use right now, for diagnostics. */
@@ -989,15 +1174,7 @@ public final class DictationService extends AccessibilityService {
              * serial so any late callback is ignored) and force a UI re-check: the
              * previous recordingReady answer belonged to a source that no longer works.
              */
-            if (waveformCapture instanceof ProjectionCapture && !ProjectionCapture.isHealthy()) {
-                waveformCapture = new WaveformCapture(this);
-                requestSerial++;
-                capturePending = false;
-                recordingReady = false;
-                invalidateWaveform(now, "projection_unhealthy");
-                showWaveformStatus("高速取帧不可用，已回退无障碍截图");
-                lastCaptureAt = 0;
-            }
+            if (provider == DictationProvider.CHATGPT) refreshFrameSource(now);
             // Heartbeat: proves the loop is alive even when no wave lines are produced.
             // Without it a silent stall is indistinguishable from "loop running, no frames".
             if (++tickCount % HEARTBEAT_EVERY_TICKS == 0 && state == State.RECORDING) {
@@ -1029,7 +1206,31 @@ public final class DictationService extends AccessibilityService {
                 }
             }
             inspect();
-        } catch (RuntimeException e) { pause("读取界面失败，已暂停；请检查当前录音"); } finally { inTick = false; }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Recording tick failed in " + state, e);
+            pause("读取界面失败，已暂停；请检查当前录音");
+        } finally {
+            inTick = false;
+        }
+    }
+
+    private void refreshFrameSource(long now) {
+        long session = ProjectionCapture.activeSession();
+        boolean healthy = session != 0 && ProjectionCapture.isHealthy();
+        boolean projectionChanged = healthy && session != attemptedProjectionSession;
+        boolean fallBack = waveformCapture instanceof ProjectionCapture && !healthy;
+        if (!projectionChanged && !fallBack) return;
+
+        abandonCapture();
+        recordingReady = false;
+        invalidateWaveform(now, "frame_source_changed");
+        lastCaptureAt = 0;
+        if (projectionChanged) {
+            useProjection(session);
+        } else {
+            useAccessibilityCapture();
+            showWaveformStatus("高速取帧不可用，已回退无障碍截图");
+        }
     }
     /**
      * The accessibility root belonging to ChatGPT.
@@ -1040,7 +1241,8 @@ public final class DictationService extends AccessibilityService {
      * "ChatGPT 不在前台". Walking getWindows() and taking the ChatGPT window is stable,
      * so that is the primary source; the old call stays as a fallback.
      */
-    private AccessibilityNodeInfo chatGptRoot() {
+    private AccessibilityNodeInfo providerRoot() {
+        if (provider == DictationProvider.GEMINI) return activeGeminiRoot();
         try {
             java.util.List<android.view.accessibility.AccessibilityWindowInfo> windows = windows();
             if (windows != null) {
@@ -1051,7 +1253,7 @@ public final class DictationService extends AccessibilityService {
                     if (w != null && w.isActive()) {
                         AccessibilityNodeInfo r = w.getRoot();
                         CharSequence pkg = r == null ? null : r.getPackageName();
-                        if (pkg != null && GPT.contentEquals(pkg)) return r;
+                        if (provider.matchesWindowPackage(pkg)) return r;
                     }
                 }
                 for (android.view.accessibility.AccessibilityWindowInfo w : windows) {
@@ -1059,11 +1261,36 @@ public final class DictationService extends AccessibilityService {
                     AccessibilityNodeInfo r = w.getRoot();
                     if (r == null) continue;
                     CharSequence pkg = r.getPackageName();
-                    if (pkg != null && GPT.contentEquals(pkg)) return r;
+                    if (provider.matchesWindowPackage(pkg)) return r;
                 }
             }
         } catch (RuntimeException ignored) { }
         return getRootInActiveWindow();
+    }
+
+    private AccessibilityNodeInfo activeGeminiRoot() {
+        try {
+            AccessibilityNodeInfo active = getRootInActiveWindow();
+            if (!canReadGeminiRoot(active)) active = null;
+            if (active != null && active.getWindowId() == geminiActivityWindowId) return active;
+            List<AccessibilityWindowInfo> visible = windows();
+            if (visible == null) return active;
+            for (AccessibilityWindowInfo window : visible) {
+                if (window == null || window.getType() != AccessibilityWindowInfo.TYPE_APPLICATION
+                        || (!window.isActive() && !window.isFocused())) continue;
+                AccessibilityNodeInfo root = window.getRoot();
+                if (!canReadGeminiRoot(root)) continue;
+                if (active == null || root.getWindowId() == geminiActivityWindowId) return root;
+                if (root.getWindowId() != active.getWindowId() && GeminiAccessibility.scan(root).surface) return root;
+            }
+            return active;
+        } catch (RuntimeException ignored) { }
+        return null;
+    }
+
+    private boolean canReadGeminiRoot(AccessibilityNodeInfo root) {
+        return root != null && DictationProvider.GEMINI.matchesWindowPackage(root.getPackageName())
+                && root.getWindowId() != otherGoogleActivityWindowId;
     }
 
     /**
@@ -1180,14 +1407,41 @@ public final class DictationService extends AccessibilityService {
         PowerManager power = (PowerManager)getSystemService(POWER_SERVICE);
         KeyguardManager lock = (KeyguardManager)getSystemService(KEYGUARD_SERVICE);
         if (!power.isInteractive() || lock.isKeyguardLocked()) { pause("屏幕关闭或锁定，已暂停；请检查当前录音"); return; }
-        AccessibilityNodeInfo root = chatGptRoot();
-        boolean rootIsChatGpt = root != null && GPT.contentEquals(root.getPackageName());
+        AccessibilityNodeInfo root = providerRoot();
+        boolean traceGeminiResources = DEBUG_VISIBILITY && state == State.ARMED
+                && now - lastGeminiResourceTrace >= 4000;
+        GeminiAccessibility.Snapshot gemini = provider == DictationProvider.GEMINI
+                ? GeminiAccessibility.scan(root, traceGeminiResources) : null;
+        boolean rootIsChatGpt = root != null && provider.matchesWindowPackage(root.getPackageName())
+                && (gemini == null || gemini.surface);
         if (rootIsChatGpt) lastGptRootAt = now;
+        if (gemini != null && !rootIsChatGpt && state == State.ARMED && windowId < 0) {
+            if (now >= deadline) pause("等待 Gemini 普通对话超时，请打开对话后重试");
+            return;
+        }
         // Only a readable ChatGPT tree may be acted on. A momentarily unreadable tree is
         // NOT "the user left" - ChatGPT rebuilds its window constantly while recording -
         // so a short grace window keeps the run alive through those gaps. Anything longer
         // counts as genuinely away and parks the loop without touching any timer.
         boolean chatGptVisible = rootIsChatGpt || now - lastGptRootAt < AWAY_CONFIRM_MS;
+        if (DEBUG_VISIBILITY && gemini != null && state == State.ARMED) {
+            diagBuf.append("  gemini activityTree=").append(gemini.activityTree)
+                    .append(" surface=").append(gemini.surface)
+                    .append(" zero=").append(gemini.newConversation)
+                    .append(" editor=").append(gemini.composer != null)
+                    .append(" draft=").append(gemini.draftText != null)
+                    .append(" mic=").append(gemini.mic != null)
+                    .append(" incomplete=").append(gemini.incomplete)
+                    .append(" ambiguous=").append(gemini.ambiguous).append('\n');
+            if (traceGeminiResources) {
+                lastGeminiResourceTrace = now;
+                diagBuf.append("  gemini nodes=").append(gemini.nodesRead)
+                        .append(" activityWindow=").append(geminiActivityWindowId)
+                        .append(" rootWindow=").append(root == null ? -1 : root.getWindowId())
+                        .append(" rootClass=").append(root == null ? "" : root.getClassName())
+                        .append(" ids=").append(gemini.resourceIds).append('\n');
+            }
+        }
         diag(now, root, rootIsChatGpt, chatGptVisible);
         AwayPolicy.Action away = AwayPolicy.decide(chatGptVisible, true, suspended);
         if (away == AwayPolicy.Action.SUSPEND_ACTIONS) {
@@ -1197,7 +1451,8 @@ public final class DictationService extends AccessibilityService {
                 // out of the office and coming back to the same work.
                 suspended = true;
                 abandonCapture(); recordingReady = false;
-                update("ChatGPT 不在前台；已暂停操作，计时继续，回到 ChatGPT 后自动继续");
+                ProjectionService.stop(this);
+                update(provider.displayName + " 不在前台；已暂停操作，回到 " + provider.displayName + " 后自动继续");
             }
             if (DEBUG_VISIBILITY && (suspendedAt == 0 || now - suspendedAt > 3000)) {
                 diagBuf.append("  away untilMs=").append(recordUntil - now)
@@ -1244,7 +1499,7 @@ public final class DictationService extends AccessibilityService {
                         .append(" deadlineMs=").append(deadline - now).append('\n');
                 flushDiag();
             }
-            update("已回到 ChatGPT；重新同步界面");
+            update("已回到 " + provider.displayName + "；重新同步界面");
         }
         if (!rootIsChatGpt) return;
         missingSince = 0;
@@ -1265,7 +1520,9 @@ public final class DictationService extends AccessibilityService {
         diagnostics.snapshot(root, state.name(), segment, false, "periodic");
         // RECORDING only needs the recording bar. Everywhere else the draft, the tabs and
         // the new-chat suggestion rows matter, so those states keep the full scan.
-        Snapshot s = state == State.RECORDING ? scanRecordingArea(root) : scan(root);
+        Snapshot s = gemini == null
+                ? (state == State.RECORDING ? scanRecordingArea(root) : scan(root))
+                : fromGemini(gemini);
         // Remember what this tick saw: the screenshot verification reuses it rather than
         // walking the same tree a second time. The serial proves the tree was read after a
         // pending screenshot request, which a timestamp cannot (same millisecond).
@@ -1298,7 +1555,7 @@ public final class DictationService extends AccessibilityService {
         boolean draftSettled = s.draft && draftSeen != null && draftChangedAt > 0
                 && now - draftChangedAt >= DRAFT_SETTLE_MS;
         boolean namingDraft = namingTextForRun != null && namingTextForRun.equals(s.draftText);
-        if (draftSettled && !namingDraft && !namingInFlight
+        if (provider == DictationProvider.CHATGPT && draftSettled && !namingDraft && !namingInFlight
                 && now - lastDraftSubmitAt >= DRAFT_SUBMIT_COOLDOWN_MS) {
             lastDraftSubmitAt = now;
             AccessibilityNodeInfo send = findSendMessage(root);
@@ -1366,30 +1623,9 @@ public final class DictationService extends AccessibilityService {
             if (namingAction == SessionNamingPolicy.Action.NAME_NOW) {
                 // Missing composer/send controls are transient evidence, not permission to
                 // fall through to recording. Retry on the next complete ARMED observation.
-                if (sendSessionName(now)) return;
+                sendSessionName();
                 return;
             }
-            /*
-             * Do NOT start recording while a naming message is in flight.
-             *
-             * The naming send is asynchronous: sendSessionName() types the text and schedules
-             * attemptNamingSend() 600 ms later to click the send arrow, because the composer
-             * repaints while it accepts the text. The state machine used to ignore that and
-             * immediately fall through to startRecording(). Recording replaces the composer
-             * with the recording bar (取消录制 / 停止录制 / 点击发送录音 and NO EditText), so by
-             * the time attemptNamingSend() ran there was no send arrow left to click, all six
-             * attempts failed, and the message was silently dropped.
-             *
-             * Measured on the device with 0.7.0: at the naming moment the tree contained
-             * cancel/stop/send-recording anchors and zero EditText nodes; the chat stayed
-             * empty and `named` stayed false, while the log did show rows=2 tabs=true - i.e.
-             * detection worked and only the ordering was wrong.
-             *
-             * Waiting here is bounded by attemptNamingSend(). Reaching its click action
-             * initializes the chat; no assistant reply or message-delivery confirmation is
-             * part of this gate.
-             */
-            if (namingInFlight) return;
             ResumePolicy.Action action = ResumePolicy.decide(
                     s.voice != null && !s.recording, s.recording, s.send != null);
             if (action == ResumePolicy.Action.ADOPT_RECORDING) {
@@ -1484,25 +1720,10 @@ public final class DictationService extends AccessibilityService {
                 showWaveformStatus("停顿信号不可用，按最长时长发送（录音界面复查中）"); return;
             }
             recordingReady = true;
-            VisualCropTracker.Action cropAction = cropTracker.observe(cropFor(s));
-            if (cropAction == VisualCropTracker.Action.REARM) {
-                // Keep the learned level statistics across a crop change: activity is
-                // normalised by the crop height, so the history stays meaningful, and
-                // clearing it re-entered the 8-sample warm-up every time the UI shifted.
-                // Re-arming happened often enough that no segment ever produced a decision.
-                if (detector != null) detector.beginSegment(now);
-                if (adaptivePause != null) adaptivePause.reset();
-                segmentVisualActiveMs = 0; invalidateWaveform(now, "crop_changed");
-                showWaveformStatus("声波区域变化，重新建立波形参考");
-            }
-            int[] crop = cropAction == VisualCropTracker.Action.SAMPLE ? cropTracker.current() : null;
-            if (crop == null) {
-                invalidateWaveform(now, "crop_changed");
-                showWaveformStatus(cropAction == VisualCropTracker.Action.DISABLE
-                        ? "停顿信号不可用，按最长时长发送（声波区域反复变化）"
-                        : "停顿信号不可用，按最长时长发送（声波区域不明确）");
-            }
-            boolean fresh = WaveformSamplingPolicy.fresh(now, lastWaveformAt) && lastWaveform != null
+            // Gemini's native waveform can remain identical during silent and spoken samples.
+            // Run the shared cutoff with no visual pause evidence until a verified source exists.
+            int[] crop = provider == DictationProvider.CHATGPT ? getVerifiedCrop(s, now) : null;
+            boolean fresh = crop != null && WaveformSamplingPolicy.fresh(now, lastWaveformAt) && lastWaveform != null
                     && lastWaveform.signal != WaveformDetector.Signal.INVALID;
             // A pause-triggered send is only warranted on a frame the detector actually saw
             // as QUIET. SEND_PAUSE alone can be latched from another code path, and sending
@@ -1525,16 +1746,40 @@ public final class DictationService extends AccessibilityService {
             // bubble still said "录音中", i.e. the lecture silently stopped recording and
             // the user had no way to notice. That is the one failure mode worth ending
             // the run for: a visible pause is recoverable, a silent one loses the lecture.
+            if (deadline > 0 && now >= deadline) {
+                pause(segment == 0 ? "等待录音入口超时，已暂停"
+                        : "等待录音入口超时，已暂停；当前录音由你处理");
+                return;
+            }
+            if (segment == 0 && s.recording && s.send != null && s.voice == null) {
+                enterRecording(now, true);
+                return;
+            }
             if (s.voice != null && !s.recording) {
                 startRecording(now, root);
-            } else if (deadline > 0 && now >= deadline) {
-                pause("等待录音入口超时；当前录音由你处理");
             } else if (now - waitingSince >= 5000) {
                 long left = deadline > 0 ? Math.max(0, (deadline - now + 999) / 1000) : 0;
-                showWaveformStatus("等待 ChatGPT 回复结束，录音入口回来后继续（" + left + " 秒后超时）");
+                showWaveformStatus("等待 " + provider.displayName + " 录音入口恢复（" + left + " 秒后超时）");
             }
         }
     }
+    private int[] getVerifiedCrop(Snapshot s, long now) {
+        VisualCropTracker.Action action = cropTracker.observe(cropFor(s));
+        if (action == VisualCropTracker.Action.SAMPLE) return cropTracker.current();
+        if (action == VisualCropTracker.Action.REARM) {
+            // Retain the learned levels while the crop settles at the new position.
+            if (detector != null) detector.beginSegment(now);
+            if (adaptivePause != null) adaptivePause.reset();
+            segmentVisualActiveMs = 0;
+            showWaveformStatus("声波区域变化，重新建立波形参考");
+        }
+        invalidateWaveform(now, "crop_changed");
+        showWaveformStatus(action == VisualCropTracker.Action.DISABLE
+                ? "停顿信号不可用，按最长时长发送（声波区域反复变化）"
+                : "停顿信号不可用，按最长时长发送（声波区域不明确）");
+        return null;
+    }
+
     private enum ActionResult { NOT_READY, SUCCESS, UNCERTAIN, ABORT }
 
     /**
@@ -1568,35 +1813,59 @@ public final class DictationService extends AccessibilityService {
      * Uses ACTION_SET_TEXT on the editable node, then clicks the send button. Only
      * called for positively identified new chats with an empty composer. The delayed click
      * is bound to the exact text inserted here so navigation cannot redirect it to another
-     * conversation. Returns true when the attempt was started.
+     * conversation.
      */
-    private boolean sendSessionName(long now) {
-        AccessibilityNodeInfo root = chatGptRoot();
-        if (root == null || !GPT.contentEquals(root.getPackageName())) return false;
-        AccessibilityNodeInfo composer = findEditable(root);
-        if (composer == null) return false;
-        String text = SessionNaming.namingWithRecall(System.currentTimeMillis());
+    private void sendSessionName() {
+        AccessibilityNodeInfo root = providerRoot();
+        if (root == null || !provider.matchesWindowPackage(root.getPackageName())) return;
+        boolean useGemini = provider == DictationProvider.GEMINI;
+        GeminiAccessibility.Snapshot gemini = useGemini ? GeminiAccessibility.scan(root) : null;
+        if (useGemini && (!gemini.surface || gemini.incomplete || gemini.ambiguous
+                || !gemini.newConversation || gemini.draftText != null)) return;
+        AccessibilityNodeInfo composer = useGemini ? gemini.composer : findEditable(root);
+        if (composer == null) return;
+        long now = System.currentTimeMillis();
+        String text = useGemini ? GeminiSessionPrompt.message(now, geminiLanguage) : SessionNaming.namingWithRecall(now);
         android.os.Bundle args = new android.os.Bundle();
         args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
-        if (!composer.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return false;
+        if (!composer.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+            if (DEBUG_VISIBILITY && useGemini) diagBuf.append("  gemini init SET_TEXT rejected\n");
+            return;
+        }
+        namingWindowId = root.getWindowId();
         pendingNamingText = text;
         namingTextForRun = text;
         namingInFlight = true;
-        update("正在为会话命名并请求回忆要求");
+        update(useGemini ? "正在准备 Gemini 听写规则" : "正在为会话命名并请求回忆要求");
         // The composer repaints while it accepts the text, so the send control can be
         // missing for a few hundred milliseconds. A single attempt was not enough: on the
         // device that one try regularly found no button and the naming was silently
         // dropped, so retry a few times before giving up.
-        handler.postDelayed(() -> attemptNamingSend(1), 600);
-        return true;
+        scheduleNamingSend(1, 600);
+    }
+
+    private void scheduleNamingSend(int attempt, long delayMs) {
+        final int run = generation;
+        handler.postDelayed(() -> {
+            if (run != generation || state != State.ARMED || !namingInFlight) return;
+            if (softPaused) {
+                deferredNamingAttempt = attempt;
+                return;
+            }
+            attemptNamingSend(attempt);
+        }, delayMs);
     }
 
     /** One bounded attempt to click send for the naming message. */
     private void attemptNamingSend(int attempt) {
-        AccessibilityNodeInfo root = chatGptRoot();
-        AccessibilityNodeInfo composer = root == null ? null : findEditable(root);
+        AccessibilityNodeInfo root = providerRoot();
+        boolean useGemini = provider == DictationProvider.GEMINI;
+        GeminiAccessibility.Snapshot gemini = useGemini ? GeminiAccessibility.scan(root) : null;
+        AccessibilityNodeInfo composer = root == null ? null : useGemini
+                ? gemini.composer : findEditable(root);
         CharSequence currentText = composer == null ? null : composer.getText();
-        if (!SessionNamingPolicy.pendingTextStillMatches(pendingNamingText,
+        if ((useGemini && (!gemini.surface || gemini.ambiguous || root.getWindowId() != namingWindowId))
+                || !SessionNamingPolicy.pendingTextStillMatches(pendingNamingText,
                 currentText == null ? null : currentText.toString())) {
             // The original composer disappeared or changed while the callback was pending.
             // Do not click a send control belonging to the newly visible conversation.
@@ -1604,25 +1873,41 @@ public final class DictationService extends AccessibilityService {
             namingInFlight = false;
             sessionNamingGate.reset();
             if (kick != null) { handler.removeCallbacks(kick); handler.post(kick); }
+            if (DEBUG_VISIBILITY && useGemini) diagBuf.append("  gemini init draft/window changed; click skipped\n");
             return;
         }
-        AccessibilityNodeInfo send = findSendMessage(root);
-        if (send != null && send.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+        AccessibilityNodeInfo send = useGemini ? (gemini.incomplete ? null : gemini.textSend) : findSendMessage(root);
+        ActionResult geminiAction = useGemini && send != null ? clickGemini(send, State.WAIT_SEND) : ActionResult.NOT_READY;
+        if (DEBUG_VISIBILITY && useGemini) {
+            diagBuf.append("  gemini init attempt=").append(attempt)
+                    .append(" send=").append(send != null).append(" action=").append(geminiAction).append('\n');
+        }
+        if (useGemini && (geminiAction == ActionResult.UNCERTAIN || geminiAction == ActionResult.ABORT)) {
+            pause("Gemini 听写规则发送未确认，请检查当前草稿");
+            return;
+        }
+        if (useGemini ? geminiAction == ActionResult.SUCCESS
+                : send != null && send.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
             sessionNamingGate.markNamingInvoked();
             pendingNamingText = null;
             namingInFlight = false;
-            // The click action is the initialization boundary. Recording resumes through
-            // the normal ARMED path as soon as ChatGPT exposes its voice entry; no response
-            // or delivery status is checked.
-            deadline = SystemClock.elapsedRealtime() + waitEntryTimeoutMs();
-            update("已发起会话命名；等待录音入口后续录");
+            // After the click, new-chat labels can disappear before the voice entry returns.
+            // Wait for that entry just as we do after sending any recorded segment.
+            state = State.WAIT_SEND;
+            waitingSince = SystemClock.elapsedRealtime();
+            deadline = waitingSince + waitEntryTimeoutMs();
+            update(useGemini ? "已发起 Gemini 听写规则发送，等待录音入口"
+                    : "已发起会话命名；等待录音入口后续录");
             if (kick != null) { handler.removeCallbacks(kick); handler.post(kick); }
             return;
         }
         if (attempt >= NAMING_SEND_ATTEMPTS) {
-            // Bounded UI action retries are not a delivery check. Do not turn a missing
-            // send control into a permanent gate or let the leftover initializer text be
-            // mistaken for user draft text later in this run.
+            if (useGemini) {
+                pause("Gemini 听写规则发送控件不可用，请检查当前草稿");
+                return;
+            }
+            // Keep the existing bounded fallback in ARMED. Only an accepted send click
+            // moves directly to waiting for the first voice entry.
             sessionNamingGate.markNamingInvoked();
             pendingNamingText = null;
             namingInFlight = false;
@@ -1630,8 +1915,7 @@ public final class DictationService extends AccessibilityService {
             if (kick != null) { handler.removeCallbacks(kick); handler.post(kick); }
             return;
         }
-        final int next = attempt + 1;
-        handler.postDelayed(() -> attemptNamingSend(next), 400);
+        scheduleNamingSend(attempt + 1, 400);
     }
 
     /** First editable, visible node inside ChatGPT. */
@@ -1722,9 +2006,10 @@ public final class DictationService extends AccessibilityService {
      *                  the enumeration walks every window and asks each for its root.
      */
     private ActionResult clickFresh(boolean voice, AccessibilityNodeInfo knownRoot) {
-        AccessibilityNodeInfo root = knownRoot != null ? knownRoot : chatGptRoot();
+        boolean useGemini = provider == DictationProvider.GEMINI;
+        AccessibilityNodeInfo root = knownRoot != null && !useGemini ? knownRoot : providerRoot();
         if (root == null) return ActionResult.NOT_READY;
-        if (!GPT.contentEquals(root.getPackageName())) return ActionResult.ABORT;
+        if (!provider.matchesWindowPackage(root.getPackageName())) return ActionResult.ABORT;
         if (root.getWindowId() != windowId) {
             // The window id changes whenever ChatGPT rebuilds its window - which is exactly
             // what happens when the user comes back from another app. Treating that as a
@@ -1738,6 +2023,7 @@ public final class DictationService extends AccessibilityService {
         KeyguardManager lock = (KeyguardManager)getSystemService(KEYGUARD_SERVICE);
         if (!power.isInteractive() || lock.isKeyguardLocked()) return ActionResult.ABORT;
         Snapshot fresh = scan(root);
+        if (useGemini && voice && fresh.draft) return ActionResult.NOT_READY;
         if (fresh.ambiguous) return ActionResult.ABORT;
         // The composer is ignored here on purpose: whether the box has text has no
         // bearing on whether recording may start.
@@ -1745,8 +2031,56 @@ public final class DictationService extends AccessibilityService {
         if (voice && (fresh.voice == null || fresh.recording || fresh.send != null)) return ActionResult.NOT_READY;
         if (!voice && (fresh.send == null || !fresh.recording || fresh.voice != null)) return ActionResult.NOT_READY;
         AccessibilityNodeInfo target = voice ? fresh.voice : fresh.send;
+        if (useGemini) return clickGemini(target, voice ? State.WAIT_RECORD : State.WAIT_SEND);
         if (!target.refresh()) return ActionResult.NOT_READY;
         return click(target);
+    }
+
+    private ActionResult clickGemini(AccessibilityNodeInfo target, State waitingState) {
+        if (!target.refresh()) return ActionResult.NOT_READY;
+        if (!DictationProvider.GEMINI.matchesWindowPackage(target.getPackageName())
+                || target.getWindowId() != windowId) return ActionResult.ABORT;
+        PowerManager power = (PowerManager)getSystemService(POWER_SERVICE);
+        KeyguardManager lock = (KeyguardManager)getSystemService(KEYGUARD_SERVICE);
+        if (!power.isInteractive() || lock.isKeyguardLocked()) return ActionResult.ABORT;
+        Rect bounds = new Rect();
+        target.getBoundsInScreen(bounds);
+        if (!RecordingFlowPolicy.actionReady(target.isEnabled(), target.isVisibleToUser(), !bounds.isEmpty())) {
+            return ActionResult.NOT_READY;
+        }
+        if (target.isClickable()) {
+            return target.performAction(AccessibilityNodeInfo.ACTION_CLICK) ? ActionResult.SUCCESS : ActionResult.UNCERTAIN;
+        }
+        if (!GeminiAccessibility.isGestureControlContainer(target)) return ActionResult.NOT_READY;
+        try {
+            List<AccessibilityWindowInfo> visible = getWindows();
+            if (visible == null) return ActionResult.NOT_READY;
+            for (AccessibilityWindowInfo overlay : visible) {
+                if (overlay == null || overlay.getType() != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue;
+                Rect covered = new Rect();
+                overlay.getBoundsInScreen(covered);
+                if (covered.contains(bounds.centerX(), bounds.centerY())) return ActionResult.NOT_READY;
+            }
+            Path point = new Path();
+            point.moveTo(bounds.exactCenterX(), bounds.exactCenterY());
+            GestureDescription gesture = new GestureDescription.Builder()
+                    .addStroke(new GestureDescription.StrokeDescription(point, 0, 50)).build();
+            final int run = generation;
+            final int window = windowId;
+            final int part = segment;
+            boolean dispatched = dispatchGesture(gesture, new GestureResultCallback() {
+                @Override public void onCancelled(GestureDescription gestureDescription) {
+                    if (generation == run && state == waitingState && segment == part && window == windowId) {
+                        pause(waitingState == State.WAIT_RECORD ? "Gemini 录音入口点击被取消，请检查当前界面"
+                                : "Gemini 发送点击被取消，请检查当前录音或草稿");
+                    }
+                }
+            }, handler);
+            return dispatched ? ActionResult.SUCCESS : ActionResult.UNCERTAIN;
+        } catch (RuntimeException error) {
+            Log.w(TAG, "Gemini native action could not be dispatched", error);
+            return ActionResult.UNCERTAIN;
+        }
     }
     private ActionResult click(AccessibilityNodeInfo label) {
         AccessibilityNodeInfo node = label;
@@ -1763,6 +2097,7 @@ public final class DictationService extends AccessibilityService {
     }
     private static final class Snapshot {
         AccessibilityNodeInfo voice, send, cancel, stop;
+        Rect geminiWaveform;
         boolean recording, draft;
         /** Text currently in the composer, or null when it is empty. Never logged. */
         String draftText;
@@ -1792,7 +2127,24 @@ public final class DictationService extends AccessibilityService {
      * the new-chat suggestion rows all matter.
      */
     private Snapshot scan(AccessibilityNodeInfo root) {
-        return scan(root, false);
+        return provider == DictationProvider.GEMINI ? fromGemini(GeminiAccessibility.scan(root)) : scan(root, false);
+    }
+
+    private static Snapshot fromGemini(GeminiAccessibility.Snapshot gemini) {
+        Snapshot result = new Snapshot();
+        result.incomplete = !gemini.surface || gemini.incomplete;
+        result.ambiguous = gemini.ambiguous;
+        result.voice = gemini.mic;
+        result.send = gemini.recordingSend;
+        result.stop = gemini.recordingStop;
+        result.recording = gemini.isRecording();
+        result.geminiWaveform = gemini.waveform;
+        result.draftText = gemini.draftText;
+        result.draft = result.draftText != null;
+        result.newChatPlaceholder = gemini.newConversation;
+        result.chatTabs = gemini.newConversation;
+        result.existingChatPlaceholder = gemini.existingConversation;
+        return result;
     }
 
     /**
@@ -2126,6 +2478,10 @@ public final class DictationService extends AccessibilityService {
     }
 
     private int[] cropFor(Snapshot s) {
+        if (provider == DictationProvider.GEMINI) {
+            Rect bounds = s.geminiWaveform;
+            return bounds == null ? null : new int[]{bounds.left, bounds.top, bounds.right, bounds.bottom};
+        }
         if (s.cancel == null || s.stop == null) return null;
         Rect a = new Rect(), b = new Rect(); s.cancel.getBoundsInScreen(a); s.stop.getBoundsInScreen(b);
         // Bounds are the authority here, not the visibility flag: the recording controls
@@ -2279,7 +2635,7 @@ public final class DictationService extends AccessibilityService {
             AccessibilityNodeInfo root = getRootInActiveWindow();
             PowerManager power = (PowerManager)getSystemService(POWER_SERVICE);
             KeyguardManager lock = (KeyguardManager)getSystemService(KEYGUARD_SERVICE);
-            if (root == null || !GPT.contentEquals(root.getPackageName()) || root.getWindowId() != win
+            if (root == null || !provider.matchesWindowPackage(root.getPackageName()) || root.getWindowId() != win
                     || !power.isInteractive() || lock.isKeyguardLocked()) { invalidateWaveform(current, "tree_stale"); return; }
             /*
              * Reuse the snapshot the tick just took instead of walking the whole tree again.

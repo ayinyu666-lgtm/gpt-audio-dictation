@@ -13,19 +13,25 @@
  * 用法：双击 start-writer.bat，或者双击 install-autostart.bat 让它开机自己起。
  */
 import http from 'node:http';
-import { readFileSync, writeFileSync, mkdirSync, appendFileSync, existsSync, readdirSync, statSync, accessSync, constants, renameSync, unlinkSync, truncateSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, appendFileSync, existsSync, readdirSync, statSync, accessSync, constants, renameSync, unlinkSync } from 'node:fs';
+import { closeSync, copyFileSync, linkSync, openSync, readSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH = path.join(HERE, 'config.json');
 const LOG_DIR = path.join(HERE, 'logs');
 const TELEMETRY_FILE = path.join(LOG_DIR, 'telemetry.jsonl');
-const SERVICE_VERSION = '1.3.2';
+const SERVICE_VERSION = '1.4.0';
 const STARTED_AT = new Date().toISOString();
+const SAVE_BODY_LIMIT = 4_000_000;
+const WEB_ORIGINS = new Set(['https://chatgpt.com', 'https://chat.openai.com']);
+const GEMINI_ORIGIN = 'https://gemini.google.com';
+const GEMINI_WRITER_PATHS = new Set(['/ping', '/save', '/telemetry']);
+const EXTENSION_ORIGIN = /^chrome-extension:\/\/[a-p]{32}$/;
 
 // 工具自身的运行状态（不含任何 ChatGPT 会话内容），用来排查"为什么不发送"
 let telemetryLatest = null;
@@ -124,19 +130,21 @@ function checkRootDir(value, probe = false) {
   }
 }
 
-function chooseRootDir() {
+function chooseRootDir(description = '选择 GPT 音频转录归档的根目录') {
   return new Promise((resolve) => {
     const script = [
       'Add-Type -AssemblyName System.Windows.Forms',
       '$utf8 = New-Object System.Text.UTF8Encoding $false',
       '[Console]::OutputEncoding = $utf8',
       '$d = New-Object System.Windows.Forms.FolderBrowserDialog',
-      '$d.Description = "选择 GPT 音频转录归档的根目录"',
+      '$d.Description = "' + description + '"',
       '$d.ShowNewFolderButton = $true',
       'if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Write($d.SelectedPath) }'
     ].join('; ');
     execFile('powershell.exe', ['-NoProfile', '-STA', '-Command', script], { windowsHide: false, timeout: 120000 }, (error, stdout) => {
-      if (error) return resolve({ ok: false, canceled: true });
+      if (error) {
+        return resolve({ ok: false, error: error.killed ? '文件夹选择超时，请重试' : '无法打开 Windows 文件夹选择窗口' });
+      }
       const selected = String(stdout || '').trim();
       resolve(selected ? { ok: true, rootDir: selected } : { ok: false, canceled: true });
     });
@@ -146,6 +154,7 @@ function chooseRootDir() {
 let rootPickerPromise = null;
 async function ensureRootSelected(force = false) {
   if (!force && config.rootDir) return { ok: true, rootDir: config.rootDir };
+  if (archivePickerBusy) return { ok: false, error: '请先关闭已打开的会话归档文件夹选择窗口' };
   if (!rootPickerPromise) {
     rootPickerPromise = chooseRootDir()
       .then((picked) => {
@@ -162,6 +171,123 @@ async function ensureRootSelected(force = false) {
       .finally(() => { rootPickerPromise = null; });
   }
   return rootPickerPromise;
+}
+
+// Each token authorizes only the folder confirmed in the Windows dialog.
+const archiveFolders = new Map();
+const archivePickerRequests = new Map();
+let archivePickerBusy = false;
+const ARCHIVE_BODY_LIMIT = 32 * 1024 * 1024;
+const ARCHIVE_HEADER_SIZE = 8192;
+const UNREADABLE_ARCHIVE_ERRORS = new Set(['EACCES', 'EPERM', 'EBUSY', 'ENOENT', 'EISDIR']);
+
+async function chooseArchiveFolder() {
+  const picked = await chooseRootDir('选择会话 Markdown 的保存文件夹');
+  if (!picked.ok) return picked;
+  const folder = realpathSync(picked.rootDir);
+  if (!statSync(folder).isDirectory()) throw invalidPathError('请选择一个文件夹');
+  accessSync(folder, constants.W_OK);
+  const token = randomUUID();
+  archiveFolders.set(token, folder);
+  if (archiveFolders.size > 64) archiveFolders.delete(archiveFolders.keys().next().value);
+  return { ok: true, token, folder: picked.rootDir };
+}
+
+function startArchivePicker(ticket) {
+  if (ticket) {
+    return archivePickerRequests.get(ticket) || { ok: false, code: 'archive_folder_expired', error: '文件夹选择已失效，请重试' };
+  }
+  if (archivePickerBusy || rootPickerPromise) return { ok: false, error: '请先关闭已打开的文件夹选择窗口' };
+  ticket = randomUUID();
+  archivePickerBusy = true;
+  archivePickerRequests.set(ticket, { ok: true, pending: true, ticket });
+  if (archivePickerRequests.size > 64) archivePickerRequests.delete(archivePickerRequests.keys().next().value);
+  chooseArchiveFolder()
+    .then((result) => { archivePickerRequests.set(ticket, result); })
+    .catch((e) => { archivePickerRequests.set(ticket, { ok: false, error: String(e.message || e) }); })
+    .finally(() => { archivePickerBusy = false; });
+  return archivePickerRequests.get(ticket);
+}
+
+function archiveConversationId(text) {
+  const header = text.split(/^---[ \t]*\r?$/m, 1)[0];
+  const id = /^- 会话 ID：[ \t]*([A-Za-z0-9_-]+)[ \t]*\r?$/m.exec(header)?.[1];
+  if (id) return id;
+  const legacy = /^- 会话：[ \t]*https:\/\/(?:chatgpt\.com|chat\.openai\.com)\/c\/([A-Za-z0-9_-]+)\/?(?:[?#][^\s]*)?[ \t]*\r?$/m.exec(header);
+  return legacy?.[1] || '';
+}
+
+function readArchiveFolder(folder) {
+  const header = Buffer.alloc(ARCHIVE_HEADER_SIZE);
+  return readdirSync(folder, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && /\.md$/i.test(entry.name))
+    .map((entry) => {
+      try {
+        const fd = openSync(path.join(folder, entry.name), 'r');
+        try {
+          const size = readSync(fd, header, 0, header.length);
+          return { name: entry.name, conversationId: archiveConversationId(header.toString('utf8', 0, size)) };
+        } finally {
+          closeSync(fd);
+        }
+      } catch (error) {
+        if (!UNREADABLE_ARCHIVE_ERRORS.has(error.code)) throw error;
+        return { name: entry.name, unreadable: true };
+      }
+    });
+}
+
+function writeArchiveFile(folder, file) {
+  const { name, text } = file || {};
+  if (typeof name !== 'string' || name.length > 180 || !/\.md$/i.test(name) ||
+      /[\\/:*?"<>|\x00-\x1f\x7f]/.test(name) ||
+      /^(?:con|prn|aux|nul|clock\$|com[1-9¹²³]|lpt[1-9¹²³])(?:[ .]|$)/i.test(name)) {
+    throw invalidPathError('归档文件名无效');
+  }
+  const conversationId = typeof text === 'string'
+    ? archiveConversationId(Buffer.from(text.slice(0, ARCHIVE_HEADER_SIZE)).toString('utf8', 0, ARCHIVE_HEADER_SIZE))
+    : '';
+  if (!conversationId) throw invalidPathError('归档 Markdown 缺少会话 ID');
+  const duplicate = readArchiveFolder(folder).find((entry) => entry.conversationId === conversationId);
+  if (duplicate) return { ok: true, duplicate: true, file: duplicate.name };
+
+  // Complete the UTF-8 write before publishing the Markdown filename.
+  const staging = path.join(folder, '.gad-archive-' + randomUUID() + '.tmp');
+  const fd = openSync(staging, 'wx');
+  try {
+    try { writeFileSync(fd, text, 'utf8'); }
+    finally { closeSync(fd); }
+    const stem = name.slice(0, -3);
+    let filename = name;
+    for (let suffix = 2; ; suffix += 1) {
+      const target = path.join(folder, filename);
+      try {
+        try { linkSync(staging, target); }
+        catch (e) {
+          if (e.code === 'EEXIST') throw e;
+          // Also support folders on filesystems that do not offer hard links.
+          copyFileSync(staging, target, constants.COPYFILE_EXCL);
+        }
+        return { ok: true, file: filename };
+      } catch (e) {
+        if (e.code !== 'EEXIST') throw e;
+        filename = stem + ' (' + suffix + ').md';
+      }
+    }
+  } finally {
+    try { unlinkSync(staging); } catch { /* 保留原始写入结果 */ }
+  }
+}
+
+async function readArchiveRequest(req) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size <= ARCHIVE_BODY_LIMIT) chunks.push(chunk);
+  }
+  if (size > ARCHIVE_BODY_LIMIT) return null;
+  return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
 }
 
 function legacyRootCandidates() {
@@ -369,6 +495,10 @@ function resolveTarget(cfg, course, when, subDirValue) {
   return path.join(dir, formatName(cfg.fileNamePattern, ctx) + '.md');
 }
 
+function isGeminiSession(url) {
+  try { return new URL(url).origin === GEMINI_ORIGIN; } catch { return false; }
+}
+
 /** 新文件才写的文件头：让文件自己说明归档来源、分类和开始时间。 */
 function renderHeader(course, when, url) {
   const lines = [];
@@ -377,7 +507,7 @@ function renderHeader(course, when, url) {
   lines.push(`- 日期：${dayString(when)}（${WEEKDAYS[when.getDay()]}）`);
   lines.push(`- 开始时间：${clockString(when)}`);
   if (url) lines.push(`- 会话：${url}`);
-  lines.push('- 来源：GPT Audio Dictation（ChatGPT 网页音频转录与本地归档）');
+  lines.push(`- 来源：GPT Audio Dictation（${isGeminiSession(url) ? 'Gemini' : 'ChatGPT'} 网页音频转录与本地归档）`);
   lines.push('');
   lines.push('---');
   lines.push('');
@@ -404,7 +534,7 @@ function renderEntry(payload, cfg) {
     out.push('');
   }
   if (cfg.includeChinese && payload.assistant) {
-    out.push('**GPT 回答 / 处理结果**');
+    out.push(`**${isGeminiSession(payload.url) ? 'Gemini' : 'GPT'} 回答 / 处理结果**`);
     out.push('');
     out.push(payload.assistant.trim());
     out.push('');
@@ -415,24 +545,54 @@ function renderEntry(payload, cfg) {
   return out.join('\n');
 }
 
+function allowsWriterOrigin(origin, pathname) {
+  return !origin || WEB_ORIGINS.has(origin) || EXTENSION_ORIGIN.test(origin) ||
+    (origin === GEMINI_ORIGIN && GEMINI_WRITER_PATHS.has(pathname));
+}
+
 function json(res, code, obj) {
   const body = JSON.stringify(obj);
+  const origin = res.req.headers.origin;
+  const cors = origin && allowsWriterOrigin(origin, new URL(res.req.url, 'http://127.0.0.1').pathname)
+    ? { 'access-control-allow-origin': origin }
+    : {};
   res.writeHead(code, {
     'content-type': 'application/json; charset=utf-8',
-    'access-control-allow-origin': '*',
+    ...cors,
     'access-control-allow-headers': 'content-type',
+    'access-control-allow-methods': 'GET, POST, OPTIONS',
+    'vary': 'Origin',
     'cache-control': 'no-store'
   });
   res.end(body);
 }
 
 function readBody(req) {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     let d = '';
-    req.on('data', (c) => { d += c; if (d.length > 4_000_000) req.destroy(); });
-    req.on('end', () => resolve(d));
-    req.on('error', () => resolve(''));
+    let tooLarge = false;
+    req.setEncoding('utf8');
+    req.on('data', (c) => {
+      if (tooLarge) return;
+      d += c;
+      if (d.length > SAVE_BODY_LIMIT) {
+        tooLarge = true;
+        d = '';
+      }
+    });
+    req.on('end', () => resolve(tooLarge ? null : d));
+    req.on('error', reject);
   });
+}
+
+function replaceTranscript(file, contents) {
+  const staging = path.join(path.dirname(file), '.gad-save-' + randomUUID() + '.tmp');
+  try {
+    writeFileSync(staging, contents, { flag: 'wx', flush: true });
+    renameSync(staging, file);
+  } finally {
+    try { unlinkSync(staging); } catch { /* 清理失败时保留原写入结果 */ }
+  }
 }
 
 /** 只在 marker 独占一行时命中，避免正文里偶然包含同样字符串被误判成回执。 */
@@ -484,9 +644,32 @@ let config = loadConfig();
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
+  const origin = req.headers.origin;
+  if (!allowsWriterOrigin(origin, url.pathname)) {
+    return json(res, 403, { ok: false, error: '该网页无法访问本地落盘服务' });
+  }
   if (req.method === 'OPTIONS') return json(res, 204, {});
 
   try {
+    if (req.method === 'POST' && ['/archive/choose-folder', '/archive/read-folder', '/archive/write-file'].includes(url.pathname)) {
+      // Ordinary web pages have no CORS permission to send this header.
+      if (req.headers['x-gad-archive'] !== '1' || (origin && !EXTENSION_ORIGIN.test(origin))) {
+        return json(res, 403, { ok: false, error: '请从转录扩展打开会话归档' });
+      }
+      const body = await readArchiveRequest(req);
+      if (!body) return json(res, 413, { ok: false, error: '单个会话文件超过 32 MB' });
+      if (url.pathname === '/archive/choose-folder') {
+        const picked = startArchivePicker(body.ticket);
+        return json(res, picked.ok || picked.canceled ? 200 : 409, picked);
+      }
+      const folder = archiveFolders.get(body.token);
+      if (!folder || !existsSync(folder) || realpathSync(folder) !== folder) {
+        return json(res, 409, { ok: false, code: 'archive_folder_expired', error: '目录授权已失效，请重新选择文件夹' });
+      }
+      if (url.pathname === '/archive/read-folder') return json(res, 200, { ok: true, entries: readArchiveFolder(folder) });
+      return json(res, 200, writeArchiveFile(folder, body.file));
+    }
+
     if (req.method === 'GET' && url.pathname === '/ping') {
       return json(res, 200, {
         ok: true,
@@ -562,7 +745,15 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/save') {
-      const p = JSON.parse((await readBody(req)) || '{}');
+      const raw = await readBody(req);
+      if (raw === null) return json(res, 413, { ok: false, error: '单段保存请求过大', retryable: false });
+      let p;
+      try { p = JSON.parse(raw); }
+      catch { return json(res, 400, { ok: false, error: '保存请求的 JSON 无效', retryable: false }); }
+      if (!p || typeof p !== 'object' || Array.isArray(p) ||
+          (p.user != null && typeof p.user !== 'string') || (p.assistant != null && typeof p.assistant !== 'string')) {
+        return json(res, 400, { ok: false, error: '保存请求的转录或回答字段无效', retryable: false });
+      }
       const user = (p.user || '').trim();
       const assistant = (p.assistant || '').trim();
       if (!user && !assistant) return json(res, 200, { ok: true, skipped: 'empty' });
@@ -581,7 +772,8 @@ const server = http.createServer(async (req, res) => {
         return json(res, 409, {
           ok: false,
           error: '请先运行 choose-save-folder.bat 选择落盘根目录',
-          retryable: false
+          code: 'missing_root',
+          retryable: true
         });
       }
       // 子文件夹：body 里带 subDir 就以它为准；没带这个字段才退回 config 的默认值。
@@ -605,7 +797,7 @@ const server = http.createServer(async (req, res) => {
         }
       }
       const rootCheck = checkRootDir(config.rootDir, false);
-      if (!rootCheck.ok) return json(res, 409, rootCheck);
+      if (!rootCheck.ok) return json(res, 409, { ...rootCheck, retryable: true });
       // 文件名取"这节课第一次发送的时刻"，由扩展带过来；没有就用本次写入时刻
       const when = p.sessionStart ? new Date(p.sessionStart) : (p.at ? new Date(p.at) : new Date());
       const file = resolveTarget(config, course, Number.isFinite(when.getTime()) ? when : new Date(), subDirValue);
@@ -620,7 +812,8 @@ const server = http.createServer(async (req, res) => {
         : '';
       const digestMarker = saveId ? '<!-- gad-save-digest:' + saveId + ':' + digest + ' -->' : '';
       const entry = renderEntry(p, config);
-      const existing = existsSync(file) ? readFileSync(file, 'utf8') : '';
+      const existingBytes = existsSync(file) ? readFileSync(file) : Buffer.alloc(0);
+      const existing = existingBytes.toString('utf8');
       if (endMarker && exactMarkerIndex(existing, endMarker) >= 0) {
         if (hasDigestMarker(existing, saveId) && exactMarkerIndex(existing, digestMarker) < 0) {
           return json(res, 409, {
@@ -653,8 +846,7 @@ const server = http.createServer(async (req, res) => {
         }
         return json(res, 200, { ok: true, file, created: false, duplicate: true, saveId });
       }
-      let beforeSize = existsSync(file) ? statSync(file).size : 0;
-      let previousChars = existing.length;
+      let previous = existingBytes;
       if (startMarker) {
         const partialAt = lastExactMarkerIndex(existing, startMarker);
         if (partialAt >= 0) {
@@ -667,59 +859,34 @@ const server = http.createServer(async (req, res) => {
               saveId
             });
           }
-          truncateSync(file, Buffer.byteLength(existing.slice(0, partialAt), 'utf8'));
-          beforeSize = statSync(file).size;
-          previousChars = existing.slice(0, partialAt).length;
+          previous = existingBytes.subarray(0, Buffer.byteLength(existing.slice(0, partialAt), 'utf8'));
         }
       }
-      const fresh = beforeSize === 0;
-      const head = (fresh && config.writeSessionHeader !== false)
-        ? renderHeader(course, when, p.url)
-        : (fresh ? '' : '');
-      const content = (startMarker ? startMarker + '\n' : '') +
+      const fresh = previous.length === 0;
+      const head = fresh && config.writeSessionHeader !== false ? renderHeader(course, when, p.url) : '';
+      const separator = !fresh && previous[previous.length - 1] !== 10 ? '\n' : '';
+      const content = separator + (startMarker ? startMarker + '\n' : '') +
         (digestMarker ? digestMarker + '\n' : '') +
         head + entry +
         (endMarker ? endMarker + '\n' : '');
-      try {
-        appendFileSync(file, content, 'utf8');
-        const written = readFileSync(file, 'utf8');
-        const endAt = endMarker ? lastExactMarkerIndex(written, endMarker) : -1;
-        const verified = endMarker
-          ? endAt >= previousChars
-          : statSync(file).size >= beforeSize + Buffer.byteLength(content, 'utf8');
-        if (!verified) {
-          throw new Error('写入后校验失败');
-        }
-      } catch (e) {
-        try {
-          if (beforeSize === 0) unlinkSync(file);
-          else truncateSync(file, beforeSize);
-        } catch (rollbackError) {
-          const wrapped = new Error(
-            String(e.message || e) +
-            '；回滚部分写入也失败：' +
-            String(rollbackError.message || rollbackError)
-          );
-          wrapped.code = e.code || rollbackError.code || '';
-          throw wrapped;
-        }
-        throw e;
-      }
+      // 同目录内落完完整副本后再替换。进程在写入中途退出时，原 Markdown 仍完整。
+      replaceTranscript(file, Buffer.concat([previous, Buffer.from(content, 'utf8')]));
 
-      log(`已落盘 → ${path.basename(file)}（原始转录 ${user.length} 字 / GPT 回答 ${assistant.length} 字）`);
+      log(`已落盘 → ${path.basename(file)}（原始转录 ${user.length} 字 / 回答 ${assistant.length} 字）`);
       return json(res, 200, { ok: true, file, created: fresh, duplicate: false, saveId });
     }
 
     return json(res, 404, { ok: false, error: 'not found' });
   } catch (e) {
     log('请求出错：' + e.message);
+    if (res.destroyed) return;
     // 路径类错误是输入问题，明确按 400 拒绝，不告诉扩展"可以重试"
     const badPath = e && e.code === 'invalid_path';
     return json(res, badPath ? 400 : 500, {
       ok: false,
       error: String(e.message || e),
       code: e.code || '',
-      retryable: badPath ? false : (e && e.retryable !== undefined ? e.retryable : isRetryableFsError(e))
+      retryable: badPath ? false : (url.pathname === '/save' || isRetryableFsError(e))
     });
   }
 });
