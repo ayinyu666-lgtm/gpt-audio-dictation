@@ -1,6 +1,8 @@
 # GPT Audio Dictation
 
-**面向 ChatGPT 网页端与 Android 的连续音频转录、自动分段、会话归档工具。**
+**支持 ChatGPT 和 Gemini 网页端与 Android 的连续听写助手，提供自动分段和本地转录归档。**
+
+v1.5.0 新增 Gemini 网页和 Android 听写，Windows 上还可以共享电脑播放的声音。详见 [v1.5.0 更新日志](CHANGELOG.md#150)。
 
 [![checks](https://github.com/ayinyu666-lgtm/gpt-audio-dictation/actions/workflows/ci.yml/badge.svg)](https://github.com/ayinyu666-lgtm/gpt-audio-dictation/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
