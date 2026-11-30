@@ -2,7 +2,7 @@
 
 **支持 ChatGPT 和 Gemini 网页端与 Android 的连续听写助手，提供自动分段和本地转录归档。**
 
-v1.5.1 改进 Android 上 Gemini 的录音控件识别、续录和草稿保护。网页端与 Android 的 Gemini 新会话提示词也加入了短段落和少量加粗的翻译排版要求。详见 [v1.5.1 更新日志](CHANGELOG.md#151)。
+v1.5.1 改进 Android 上 Gemini 的录音控件识别、续录和草稿保护。网页端与 Android 的 Gemini 新会话提示词也加入了短段落和少量加粗的翻译排版要求。详见 [v1.5.1 更新日志](CHANGELOG.md#151---2026-11-30)。
 
 [![checks](https://github.com/ayinyu666-lgtm/gpt-audio-dictation/actions/workflows/ci.yml/badge.svg)](https://github.com/ayinyu666-lgtm/gpt-audio-dictation/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
