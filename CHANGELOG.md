@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.5.1 - 2026-11-30
+
+- Improved Gemini control targeting on Android and added a check that recording has started when the assistant starts the next segment.
+- Preserved unsent Gemini drafts on Android and resumed dictation after the user sends or clears the draft.
+- Kept the Android floating control visible during brief Gemini interface transitions and after an automatic pause while Gemini remains in the foreground.
+- Updated Gemini's default new-conversation instructions on Android and web to request short translation paragraphs and sparing use of bold. This formatting change keeps the existing sending rules and timing.
+
 ## 1.5.0
 
 - Added Gemini web dictation with editable conversation instructions and references to Canvas in Markdown archives.

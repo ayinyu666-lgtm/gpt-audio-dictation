@@ -39,8 +39,7 @@ final class FloatingControl {
     interface Host {
         boolean isRunning();
 
-        /** A run exists but the user parked it: the bubble still shows, reading 暂停中. */
-        boolean isPaused();
+        String statusLabel();
 
         void onOverlayToggle();
 
@@ -122,7 +121,7 @@ final class FloatingControl {
 
     void refresh() {
         if (bubbleText == null || bubble == null) return;
-        bubbleText.setText(OverlayStatus.label(host.isRunning(), host.isPaused()));
+        bubbleText.setText(host.statusLabel());
         GradientDrawable bg = new GradientDrawable();
         bg.setShape(GradientDrawable.OVAL);
         bg.setColor(host.isRunning() ? 0xF2E8F0FE : 0xF2FFFFFF);
@@ -135,7 +134,7 @@ final class FloatingControl {
         box.setOrientation(LinearLayout.VERTICAL);
         box.setGravity(Gravity.CENTER);
         bubbleText = new TextView(service);
-        bubbleText.setText(OverlayStatus.label(host.isRunning(), host.isPaused()));
+        bubbleText.setText(host.statusLabel());
         bubbleText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         bubbleText.setTextColor(TEXT);
         bubbleText.setGravity(Gravity.CENTER);

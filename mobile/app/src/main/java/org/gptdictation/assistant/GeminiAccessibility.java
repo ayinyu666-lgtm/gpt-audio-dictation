@@ -1,9 +1,11 @@
 package org.gptdictation.assistant;
 
+import android.graphics.Point;
 import android.graphics.Rect;
 import android.view.accessibility.AccessibilityNodeInfo;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 
 /** Reads the native Gemini chat composer hosted by the Google app. */
 final class GeminiAccessibility {
@@ -24,11 +26,13 @@ final class GeminiAccessibility {
     private static final int MAX_NODES = 5000;
 
     private enum Control { NONE, MIC, RECORD_SEND }
+    enum Action { MIC, RECORD_SEND, TEXT_SEND }
 
     static final class Snapshot {
         boolean activityTree, surface, incomplete, ambiguous, newConversation, existingConversation;
         AccessibilityNodeInfo composer, mic, recordingSend, recordingStop, textSend;
         private AccessibilityNodeInfo micOwner, recordingSendOwner;
+        private final ArrayList<AccessibilityNodeInfo> gestureControls = new ArrayList<>();
         String draftText;
         Rect waveform;
         int nodesRead;
@@ -59,11 +63,6 @@ final class GeminiAccessibility {
     static boolean isConversationActivity(CharSequence packageName, CharSequence className) {
         return DictationProvider.GEMINI.matchesWindowPackage(packageName)
                 && className != null && ACTIVITY_CLASS.contentEquals(className);
-    }
-
-    static boolean isGestureControlContainer(AccessibilityNodeInfo node) {
-        String id = resourceId(node);
-        return TEXT_SEND.equals(id) || MIC.equals(id) || RECORD_SEND.equals(id);
     }
 
     static Snapshot scan(AccessibilityNodeInfo root) {
@@ -109,6 +108,9 @@ final class GeminiAccessibility {
             if ((USER_MESSAGE.equals(id) || RESPONSE.equals(id)) && node.isVisibleToUser()) {
                 result.existingConversation = true;
             }
+            if (MIC.equals(id) || STOP.equals(id) || RECORD_SEND.equals(id) || TEXT_SEND.equals(id)) {
+                result.gestureControls.add(node);
+            }
             readComposerNode(result, node, id, control, owner);
             for (int i = 0; i < node.getChildCount(); i++) {
                 AccessibilityNodeInfo child = node.getChild(i);
@@ -138,6 +140,80 @@ final class GeminiAccessibility {
 
     private static boolean isBareGeminiId(String id) {
         return id != null && id.startsWith("assistant_") && id.indexOf(':') < 0;
+    }
+
+    /** Refreshes and verifies the native role immediately before any click. */
+    static boolean actionReady(AccessibilityNodeInfo target, Snapshot snapshot, Action action) {
+        if (target == null || snapshot == null || !snapshot.surface || snapshot.incomplete
+                || snapshot.ambiguous) return false;
+        AccessibilityNodeInfo selected;
+        AccessibilityNodeInfo owner;
+        String expectedId;
+        switch (action) {
+            case MIC:
+                if (snapshot.draftText != null || snapshot.recordingStop != null
+                        || snapshot.recordingSend != null) return false;
+                selected = snapshot.mic;
+                owner = snapshot.micOwner;
+                expectedId = MIC;
+                break;
+            case RECORD_SEND:
+                if (!snapshot.isRecording()) return false;
+                selected = snapshot.recordingSend;
+                owner = snapshot.recordingSendOwner;
+                expectedId = RECORD_SEND;
+                break;
+            case TEXT_SEND:
+                if (snapshot.recordingStop != null || snapshot.recordingSend != null) return false;
+                selected = snapshot.textSend;
+                owner = selected;
+                expectedId = TEXT_SEND;
+                break;
+            default:
+                return false;
+        }
+        if (!target.equals(selected) || owner == null || target.getWindowId() != owner.getWindowId()
+                || !target.refresh()
+                || !DictationProvider.GEMINI.matchesWindowPackage(target.getPackageName())
+                || !target.isVisibleToUser() || !target.isEnabled()) return false;
+        Rect targetBounds = new Rect();
+        target.getBoundsInScreen(targetBounds);
+        if (targetBounds.isEmpty()) return false;
+        if (target.equals(owner)) return expectedId.equals(resourceId(target));
+        if (!owner.refresh() || !owner.isVisibleToUser() || !expectedId.equals(resourceId(owner))) return false;
+        CharSequence label = target.getContentDescription();
+        return action == Action.MIC ? labeled(label, "麦克风", "Microphone")
+                : labeled(label, "发送", "Send");
+    }
+
+    /** Returns a tap point only when the selected container has an unobstructed center. */
+    static Point gesturePoint(AccessibilityNodeInfo target, Snapshot snapshot, Action action) {
+        if (!actionReady(target, snapshot, action)) return null;
+        AccessibilityNodeInfo owner = action == Action.MIC ? snapshot.micOwner
+                : action == Action.RECORD_SEND ? snapshot.recordingSendOwner : snapshot.textSend;
+        if (!target.equals(owner)) return null;
+        String expectedId = resourceId(target);
+        Rect bounds = new Rect();
+        target.getBoundsInScreen(bounds);
+        Point point = new Point(bounds.centerX(), bounds.centerY());
+        Rect competing = new Rect();
+        for (AccessibilityNodeInfo other : snapshot.gestureControls) {
+            if (other.equals(target) || other.getWindowId() != target.getWindowId()) continue;
+            // A disappearing node may still occupy this point while Gemini animates it out.
+            other.getBoundsInScreen(competing);
+            if (other.isVisibleToUser() && (competing.isEmpty() || competing.contains(point.x, point.y))) {
+                return null;
+            }
+            if (other.refresh() && other.isVisibleToUser()) {
+                other.getBoundsInScreen(competing);
+                if (competing.isEmpty() || competing.contains(point.x, point.y)) return null;
+            }
+        }
+        // No other accessibility call may leave us using geometry that has since moved.
+        if (!target.refresh() || !target.isVisibleToUser() || !target.isEnabled()
+                || !expectedId.equals(resourceId(target))) return null;
+        target.getBoundsInScreen(competing);
+        return bounds.equals(competing) ? point : null;
     }
 
     private static void readComposerNode(Snapshot result, AccessibilityNodeInfo node, String id,

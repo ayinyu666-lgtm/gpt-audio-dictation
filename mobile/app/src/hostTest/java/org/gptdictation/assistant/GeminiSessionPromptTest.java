@@ -26,6 +26,9 @@ public final class GeminiSessionPromptTest {
                     || !message.contains("默认用" + language.displayName + "输出逐段翻译")
                     || !message.contains("简短参考答案")
                     || !message.contains("交互演示或 Canvas")
+                    || !message.contains("段间留一空行")
+                    || !message.contains("每条回复最多三处加粗")
+                    || !message.contains("自问自答")
                     || !message.endsWith("等待第一段录音。")) {
                 throw new AssertionError("Gemini initialization rules are incomplete");
             }

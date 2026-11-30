@@ -1,8 +1,8 @@
 {
   "name": "gpt-audio-dictation",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "private": true,
-  "description": "ChatGPT web audio dictation automation with local-first transcript archiving.",
+  "description": "Continuous dictation for ChatGPT and Gemini on web and Android, with local transcript archiving.",
   "license": "MIT",
   "scripts": {
     "check": "node scripts/check.mjs",

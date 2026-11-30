@@ -2,7 +2,7 @@
 
 **支持 ChatGPT 和 Gemini 网页端与 Android 的连续听写助手，提供自动分段和本地转录归档。**
 
-v1.5.0 新增 Gemini 网页和 Android 听写，Windows 上还可以共享电脑播放的声音。详见 [v1.5.0 更新日志](CHANGELOG.md#150)。
+v1.5.1 改进 Android 上 Gemini 的录音控件识别、续录和草稿保护。网页端与 Android 的 Gemini 新会话提示词也加入了短段落和少量加粗的翻译排版要求。详见 [v1.5.1 更新日志](CHANGELOG.md#151)。
 
 [![checks](https://github.com/ayinyu666-lgtm/gpt-audio-dictation/actions/workflows/ci.yml/badge.svg)](https://github.com/ayinyu666-lgtm/gpt-audio-dictation/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -34,7 +34,7 @@ v1.5.0 新增 Gemini 网页和 Android 听写，Windows 上还可以共享电脑
 - 临时错误自动退避重试；不可自动解决的任务保留为失败状态，可在面板处理。
 - Windows 原生目录选择、可写探针、配置备份与恢复。
 - 本地 Markdown 写入使用内容摘要、重复检测、半段恢复和冲突保护。
-- Android 无障碍助手可在手机前台 ChatGPT 中辅助开始、分段、提交和续录。
+- Android 无障碍助手可在手机前台 ChatGPT 或 Gemini 中辅助开始、分段、提交和续录。
 - 浏览器会话归档可按日期预览，包括在手机上录制的 ChatGPT 会话。勾选会话、选定文件夹后即可保存 Markdown。
 - 手机会话快照工具可把外部导出的会话写成严格校验、不可覆盖的本地 Markdown。
 
@@ -67,7 +67,7 @@ v1.5.0 新增 Gemini 网页和 Android 听写，Windows 上还可以共享电脑
 
 ### Android 手机端
 
-1. 从 Release 下载 `gpt-audio-dictation-android-0.9.6.apk`。
+1. 从 Release 下载 `gpt-audio-dictation-android-0.9.8.apk`。
 2. 安装后在 Android 无障碍设置中启用“听写助手”，并允许通知。
 3. 保持手机解锁、亮屏，在听写助手里选择 ChatGPT 或 Gemini，再点对应的打开按钮。
 4. 先用可丢弃的短会话试录，确认控件和录音质量后再正式使用。
@@ -348,7 +348,7 @@ Copy-Item writer\config.example.json writer\config.json
 
 ## 版本
 
-当前版本：`1.5.0`
+当前版本：`1.5.1`
 
 变更记录见 [`CHANGELOG.md`](CHANGELOG.md)。
 
