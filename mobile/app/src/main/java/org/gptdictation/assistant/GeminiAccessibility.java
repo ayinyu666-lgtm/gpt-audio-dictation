@@ -138,6 +138,18 @@ final class GeminiAccessibility {
         return isBareGeminiId(id) ? ID_PREFIX + id : id;
     }
 
+    /** Fixed diagnostic roles reveal no composer text or arbitrary resource identifiers. */
+    static String diagnosticRole(String rawId) {
+        String id = isBareGeminiId(rawId) ? ID_PREFIX + rawId : rawId;
+        if (MIC.equals(id)) return "gemini_mic";
+        if (STOP.equals(id)) return "gemini_stop_listening";
+        if (RECORD_SEND.equals(id)) return "gemini_recording_send";
+        if (TEXT_SEND.equals(id)) return "gemini_text_send";
+        if (COMPOSER.equals(id)) return "gemini_composer";
+        if (WAVE.equals(id)) return "gemini_waveform";
+        return "";
+    }
+
     private static boolean isBareGeminiId(String id) {
         return id != null && id.startsWith("assistant_") && id.indexOf(':') < 0;
     }

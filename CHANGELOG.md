@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — Android 0.9.10
+
+- Count only dispatched Gemini microphone actions toward the startup retry limit; unavailable controls no longer exhaust retries.
+- Recheck Gemini recording controls after brief interface transitions and resume the same segment if no send action occurred.
+- Adopt a recording the user manually starts while a Gemini draft is held, and clear recovery permission after an actual send or stop.
+- Refresh a contradictory Gemini accessibility tree before retrying the microphone, while retaining the original retry and overlap protections.
+- Capture privacy-filtered diagnostics from the selected provider's active window, including Gemini.
+- Keep the existing ChatGPT recording behavior, sending rules, timing limits, and overlapping-control click protections.
+
 ## 1.5.1 - 2026-11-30
 
 - Improved Gemini control targeting on Android and added a check that recording has started when the assistant starts the next segment.

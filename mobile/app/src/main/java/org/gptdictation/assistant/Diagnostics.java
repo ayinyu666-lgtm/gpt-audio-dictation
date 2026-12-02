@@ -18,7 +18,7 @@ final class Diagnostics {
     private static final int MAX_NODES = 1200;
     private static final int MAX_BYTES = 8 * 1024 * 1024;
     private static final long INTERVAL = 1000;
-    private static final String GPT = "com.openai.chatgpt";
+    private DictationProvider provider = DictationProvider.CHATGPT;
     private FileOutputStream out;
     private DiagnosticHasher hasher;
     private long started, lastSample = -INTERVAL;
@@ -28,8 +28,9 @@ final class Diagnostics {
     private String filename;
 
     String status() { return status; }
-    void start(Context context) {
+    void start(Context context, DictationProvider selectedProvider) {
         close();
+        provider = selectedProvider;
         try {
             byte[] key = new byte[32]; new SecureRandom().nextBytes(key); hasher = new DiagnosticHasher(key);
             byte[] id = new byte[12]; new SecureRandom().nextBytes(id);
@@ -43,12 +44,12 @@ final class Diagnostics {
             out = new FileOutputStream(file, false); started = SystemClock.elapsedRealtime(); lastSample = -INTERVAL; bytesWritten = 0; events = 0; eventWindow = -1; eventCount = 0; droppedEvents = 0;
             filename = name.toString(); status = "记录中：" + filename;
             context.getSharedPreferences("diagnostics", 0).edit().putString("last_file", name.toString()).apply();
-            JSONObject header = new JSONObject(); header.put("type", "header"); header.put("schema", 1); header.put("scope", "active_chatgpt_window"); header.put("hash", "HMAC-SHA256-ephemeral-per-run"); header.put("max_nodes", MAX_NODES); header.put("max_bytes", MAX_BYTES);
+            JSONObject header = new JSONObject(); header.put("type", "header"); header.put("schema", 1); header.put("scope", "active_" + provider.setting + "_window"); header.put("hash", "HMAC-SHA256-ephemeral-per-run"); header.put("max_nodes", MAX_NODES); header.put("max_bytes", MAX_BYTES);
             write(header);
         } catch (Exception e) { fail(); }
     }
     void event(AccessibilityEvent e, String state, int segment) {
-        if (out == null || e.getPackageName() == null || !GPT.contentEquals(e.getPackageName())) return;
+        if (out == null || !provider.matchesWindowPackage(e.getPackageName())) return;
         events |= e.getEventType();
         long elapsed = SystemClock.elapsedRealtime() - started, window = elapsed / 1000;
         if (window != eventWindow) { eventWindow = window; eventCount = 0; }
@@ -59,7 +60,7 @@ final class Diagnostics {
         } catch (Exception ex) { fail(); }
     }
     void snapshot(AccessibilityNodeInfo root, String state, int segment, boolean force, String phase) {
-        if (out == null) return;
+        if (out == null || root == null || !provider.matchesWindowPackage(root.getPackageName())) return;
         long elapsed = SystemClock.elapsedRealtime() - started;
         if (!force && elapsed - lastSample < INTERVAL) return;
         try {
@@ -69,14 +70,16 @@ final class Diagnostics {
             JSONArray nodes = new JSONArray(); ArrayDeque<Entry> queue = new ArrayDeque<>(); queue.add(new Entry(root, -1, 0));
             while (!queue.isEmpty() && nodes.length() < MAX_NODES) {
                 Entry entry = queue.removeFirst(); AccessibilityNodeInfo node = entry.node;
-                if (node.getPackageName() == null || !GPT.contentEquals(node.getPackageName())) continue;
+                if (!provider.matchesWindowPackage(node.getPackageName())) continue;
                 int id = nodes.length(); JSONObject o = new JSONObject(); Rect rect = new Rect(); node.getBoundsInScreen(rect);
                 o.put("id", id); o.put("parent", entry.parent); o.put("index", entry.index);
                 o.put("class", safeClass(node.getClassName())); o.put("bounds", new JSONArray().put(rect.left).put(rect.top).put(rect.right).put(rect.bottom));
                 o.put("visible", node.isVisibleToUser()); o.put("clickable", node.isClickable()); o.put("enabled", node.isEnabled()); o.put("editable", node.isEditable()); o.put("scrollable", node.isScrollable()); o.put("selected", node.isSelected());
                 o.put("child_count", node.getChildCount());
                 o.put("text_hash", hasher.hash(node.getText())); o.put("desc_hash", hasher.hash(node.getContentDescription())); o.put("resource_hash", hasher.hash(node.getViewIdResourceName()));
-                o.put("role_hint", roleHint(node.getContentDescription()));
+                String geminiRole = provider == DictationProvider.GEMINI
+                        ? GeminiAccessibility.diagnosticRole(node.getViewIdResourceName()) : "";
+                o.put("role_hint", geminiRole.isEmpty() ? roleHint(node.getContentDescription()) : geminiRole);
                 nodes.put(o);
                 for (int i = 0; i < node.getChildCount() && queue.size() + nodes.length() < MAX_NODES; i++) {
                     AccessibilityNodeInfo child = node.getChild(i); if (child != null) queue.add(new Entry(child, id, i));

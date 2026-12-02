@@ -21,6 +21,12 @@ final class GeminiRecordingStart {
         interruptObservation();
     }
 
+    /** A failed readiness check did not dispatch a tap and must not spend an attempt. */
+    void retryResult(long now, boolean actionAttempted) {
+        if (actionAttempted) attempted(now);
+        else interruptObservation();
+    }
+
     void interruptObservation() { idleSince = -1; }
 
     boolean canRetry(long now, boolean idleMicVisible) {
