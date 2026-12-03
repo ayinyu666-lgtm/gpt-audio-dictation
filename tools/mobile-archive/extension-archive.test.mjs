@@ -271,3 +271,82 @@ test('archive UI previews, selects and saves only chosen sessions to the authori
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('scrapeVisibleConversation extracts new [data-response-body] ChatGPT DOM without MarkdownRoot', () => {
+  class FakeDomNode {
+    constructor(tagName, attrs, innerText, children = []) {
+      this.tagName = tagName;
+      this.attrs = { ...attrs };
+      this.innerText = innerText;
+      this.children = children;
+      this.parentElement = null;
+      for (const c of this.children) c.parentElement = this;
+    }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    closest() { return null; }
+    matches(sel) {
+      const cls = String(this.attrs.class || '').split(/\s+/).filter(Boolean);
+      if (sel === '[class~="group/user-message"]') return cls.includes('group/user-message');
+      if (sel === '[data-response-body]') return Object.prototype.hasOwnProperty.call(this.attrs, 'data-response-body');
+      if (sel === '.sr-only') return cls.includes('sr-only');
+      if (sel === '[data-conversation-role]') return Object.prototype.hasOwnProperty.call(this.attrs, 'data-conversation-role');
+      if (sel === '[data-markdown-copy="exclude"]') return this.attrs['data-markdown-copy'] === 'exclude';
+      if (sel === 'button') return this.tagName === 'BUTTON';
+      if (sel === '[role="button"]') return this.attrs.role === 'button';
+      if (sel === 'svg') return this.tagName === 'svg';
+      return false;
+    }
+    querySelectorAll(sel) {
+      const parts = sel.split(',').map((s) => s.trim()).filter(Boolean);
+      const out = [];
+      const walk = (n) => {
+        for (const c of n.children) {
+          if (parts.some((p) => c.matches(p))) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    remove() {
+      if (this.parentElement) this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+    }
+    cloneNode() {
+      const copy = new FakeDomNode(this.tagName, this.attrs, this.innerText, this.children.map((c) => c.cloneNode(true)));
+      Object.defineProperty(copy, 'innerText', {
+        get: () => copy.children.length
+          ? copy.children.map((c) => c.innerText).filter(Boolean).join('\n')
+          : this.innerText
+      });
+      return copy;
+    }
+  }
+  const u1 = new FakeDomNode('DIV', { class: 'group/user-message' }, 'Erste Frage');
+  const a1 = new FakeDomNode('DIV', { 'data-response-body': 'm1' }, '第一个回答');
+  const u2 = new FakeDomNode('DIV', { class: 'group/user-message' }, 'Zweite Frage');
+  const a2 = new FakeDomNode('DIV', { 'data-response-body': 'm2' }, '第二个回答');
+  const ordered = [u1, a1, u2, a2];
+  for (const n of ordered) {
+    n.compareDocumentPosition = (other) => (ordered.indexOf(n) < ordered.indexOf(other) ? 4 : 2);
+  }
+  const fakeDoc = {
+    title: '新架构测试 - ChatGPT',
+    location: { href: 'https://chatgpt.com/c/mock-new-dom-conv' },
+    querySelectorAll(sel) {
+      return ordered.filter((n) => n.matches(sel));
+    }
+  };
+  const sandbox = { document: fakeDoc, location: fakeDoc.location, console };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(readFileSync(new URL('../../extension/archive-import.js', import.meta.url), 'utf8'), sandbox);
+  const scraped = sandbox.GadArchive.scrapeVisibleConversation(fakeDoc);
+  assert.deepEqual(
+    Array.from(scraped.messages, (m) => ({ role: m.role, text: m.text })),
+    [
+      { role: 'user', text: 'Erste Frage' },
+      { role: 'assistant', text: '第一个回答' },
+      { role: 'user', text: 'Zweite Frage' },
+      { role: 'assistant', text: '第二个回答' }
+    ]
+  );
+});

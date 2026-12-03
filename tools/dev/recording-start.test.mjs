@@ -898,3 +898,188 @@ test('processSaveQueue does not hijack a pending root job created by another tab
   assert.equal(stored.routeKey, 'https://fixture.invalid/');
   assert.equal(stored.tabSessionId, 't-other-tab-xyz');
 });
+
+test('processSaveQueue extracts new [data-response-body] ChatGPT DOM without MarkdownRoot', async () => {
+  class MockNode {
+    constructor({ tagName = 'DIV', attrs = {}, innerText = '', children = [], parentElement = null } = {}) {
+      this.tagName = tagName;
+      this.attrs = { ...attrs };
+      this.innerText = innerText;
+      this.children = children;
+      this.parentElement = parentElement;
+      for (const c of this.children) c.parentElement = this;
+    }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    closest() { return null; }
+    getClientRects() { return [{ width: 10, height: 10 }]; }
+    getBoundingClientRect() { return { width: 10, height: 10 }; }
+    matches(sel) {
+      const cls = String(this.attrs.class || '').split(/\s+/).filter(Boolean);
+      if (sel === '[class~="group/user-message"]') return cls.includes('group/user-message');
+      if (sel === '[data-response-body]') return Object.prototype.hasOwnProperty.call(this.attrs, 'data-response-body');
+      if (sel === '[data-chatgpt-assistant-response]') return Object.prototype.hasOwnProperty.call(this.attrs, 'data-chatgpt-assistant-response');
+      if (sel === '[data-testid="stop-button"]') return this.attrs['data-testid'] === 'stop-button';
+      if (sel === '.sr-only') return cls.includes('sr-only');
+      if (sel === '[data-conversation-role]') return Object.prototype.hasOwnProperty.call(this.attrs, 'data-conversation-role');
+      if (sel === '[data-markdown-copy="exclude"]') return this.attrs['data-markdown-copy'] === 'exclude';
+      if (sel === 'button') return this.tagName === 'BUTTON';
+      if (sel === '[role="button"]') return this.attrs.role === 'button';
+      if (sel === 'svg') return this.tagName === 'svg';
+      return false;
+    }
+    querySelectorAll(sel) {
+      const parts = sel.split(',').map((s) => s.trim()).filter(Boolean);
+      const out = [];
+      const walk = (n) => {
+        for (const c of n.children) {
+          if (parts.some((p) => c.matches(p))) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    remove() {
+      if (this.parentElement) {
+        this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+      }
+    }
+    cloneNode(deep = true) {
+      const copy = new MockNode({
+        tagName: this.tagName,
+        attrs: this.attrs,
+        innerText: this.innerText,
+        children: deep ? this.children.map((c) => c.cloneNode(true)) : []
+      });
+      Object.defineProperty(copy, 'innerText', {
+        get: () => copy.children.length
+          ? copy.children.map((c) => c.innerText).filter(Boolean).join('\n\n')
+          : this.innerText
+      });
+      return copy;
+    }
+    compareDocumentPosition(other) {
+      const aIdx = turns.findIndex((t) => t === this || t.children.includes(this));
+      const bIdx = turns.findIndex((t) => t === other || t.children.includes(other));
+      return aIdx < bIdx ? 4 : (aIdx > bIdx ? 2 : 0);
+    }
+  }
+
+  const userTurn = new MockNode({ attrs: { class: 'group/user-message' }, innerText: 'Heute sprechen wir ueber Katalysatoren.' });
+  const srHeader = new MockNode({ tagName: 'H4', attrs: { class: 'sr-only', 'data-conversation-role': 'assistant' }, innerText: 'ChatGPT 说：' });
+  const body = new MockNode({ attrs: { 'data-response-body': 'msg-1' }, innerText: '今天我们讨论催化剂。' });
+  const actions = new MockNode({ attrs: { 'data-markdown-copy': 'exclude' }, innerText: '复制' });
+  const asstTurn = new MockNode({ attrs: { 'data-chatgpt-assistant-response': '' }, children: [srHeader, body, actions] });
+
+  const job = {
+    saveId: 's-new-dom-1',
+    index: 1,
+    at: 199000,
+    url: 'https://fixture.invalid/c/new-dom-save-1',
+    routeKey: 'https://fixture.invalid/c/new-dom-save-1',
+    queuedAt: 199000,
+    sessionStart: 199000,
+    durationSec: 12,
+    speechSec: 9,
+    course: 'TestCourse',
+    subDir: '原始录音',
+    userOrdinal: 1,
+    userFingerprint: '',
+    userLooseFingerprint: '',
+    userFingerprintSource: '',
+    blocked: false,
+    lastError: '',
+    lastSeen: '',
+    stable: 0
+  };
+
+  let time = 200000;
+  let timerId = 0;
+  const timers = new Map();
+  const location = new URL('/c/new-dom-save-1', 'https://fixture.invalid');
+  const storageMap = new Map([['gad.pageSaveJob.v1:' + job.saveId, JSON.stringify(job)]]);
+  const localStorage = {
+    get length() { return storageMap.size; },
+    key: (i) => Array.from(storageMap.keys())[i],
+    getItem: (k) => storageMap.get(k) ?? null,
+    setItem: (k, v) => storageMap.set(k, String(v)),
+    removeItem: (k) => storageMap.delete(k)
+  };
+  Object.defineProperty(localStorage, 'gad.pageSaveJob.v1:' + job.saveId, {
+    enumerable: true,
+    get: () => storageMap.get('gad.pageSaveJob.v1:' + job.saveId)
+  });
+  let receiveMessage;
+  const saves = [];
+  const turns = [userTurn, asstTurn];
+  let stopBtn = new MockNode({ tagName: 'BUTTON', attrs: { 'data-testid': 'stop-button', 'aria-label': '停止流式传输' } });
+  const document = {
+    visibilityState: 'visible',
+    body: { innerText: '' },
+    addEventListener() {},
+    querySelector(sel) {
+      if (stopBtn && (sel === '[data-testid="stop-button"]' || sel === 'button[aria-label="停止流式传输"]')) return stopBtn;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (stopBtn && (sel === '[data-testid="stop-button"]' || sel === 'button[aria-label="停止流式传输"]')) return [stopBtn];
+      const res = [];
+      const walk = (n) => {
+        if (n.matches(sel)) res.push(n);
+        for (const c of n.children) walk(c);
+      };
+      for (const t of turns) walk(t);
+      return res;
+    }
+  };
+  const window = {
+    addEventListener(type, cb) { if (type === 'message') receiveMessage = cb; },
+    postMessage(d) { if (d && d.type === 'save') saves.push(d.payload); },
+    AudioContext: class {
+      sampleRate = 48000;
+      resume() { return Promise.resolve(); }
+      createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+      createAnalyser() { return { disconnect() {}, getFloatTimeDomainData() {} }; }
+    }
+  };
+  const navigator = { mediaDevices: { getUserMedia: async () => ({}) } };
+  const schedule = (cb, delay, interval = 0) => {
+    const id = ++timerId;
+    timers.set(id, { cb, at: time + delay, interval });
+    return id;
+  };
+  runInNewContext(hook, {
+    window, document, navigator, location, localStorage, URL,
+    Node: { DOCUMENT_POSITION_FOLLOWING: 4 },
+    Date: class extends Date { static now() { return time; } },
+    setTimeout: schedule,
+    setInterval: (cb, delay) => schedule(cb, delay, delay),
+    clearTimeout: (id) => timers.delete(id),
+    clearInterval: (id) => timers.delete(id)
+  });
+  receiveMessage({ data: { __gad: true, dir: 'main', type: 'config', payload: { saveEnabled: true, saveCourse: 'TestCourse' } } });
+  const step = async (ms) => {
+    const until = time + ms;
+    await new Promise(setImmediate);
+    for (;;) {
+      const next = [...timers.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+      if (!next || next[1].at > until) break;
+      const [id, timer] = next;
+      time = timer.at;
+      if (timer.interval) timer.at += timer.interval;
+      else timers.delete(id);
+      timer.cb();
+      await new Promise(setImmediate);
+    }
+  };
+  // While stop-button is present, must NOT submit save
+  await step(4000);
+  assert.equal(saves.length, 0);
+  // Once streaming finishes, two stable ticks (~3s) publish the clean answer without sr-only header
+  stopBtn = null;
+  await step(3500);
+  assert.equal(saves.length, 1);
+  assert.equal(saves[0].user, 'Heute sprechen wir ueber Katalysatoren.');
+  assert.equal(saves[0].assistant, '今天我们讨论催化剂。');
+  assert.equal(saves[0].course, 'TestCourse');
+});

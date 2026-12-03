@@ -738,11 +738,27 @@
     if (!node) return '';
     try {
       const clone = node.cloneNode(true);
-      clone.querySelectorAll('button, [role="button"], svg').forEach((item) => item.remove());
+      clone.querySelectorAll('button, [role="button"], svg, .sr-only, [data-conversation-role], [data-markdown-copy="exclude"]')
+        .forEach((item) => item.remove());
       return String(clone.innerText || clone.textContent || '').trim();
     } catch {
       return String(node.innerText || node.textContent || '').trim();
     }
+  }
+
+  function outerDomMatches(page, selector) {
+    return Array.from(page.querySelectorAll(selector)).filter((node) => {
+      const parent = node.parentElement;
+      return !(parent && parent.closest && parent.closest(selector));
+    });
+  }
+
+  function firstOuterDomMatches(page, selectors) {
+    for (const selector of selectors) {
+      const found = outerDomMatches(page, selector);
+      if (found.length) return found;
+    }
+    return [];
   }
 
   /** 从当前页面 DOM 抓可见消息（兜底路径，必然标注 visible_only）。 */
@@ -762,16 +778,33 @@
       messages.push({ role, text, status: '', messageId, createTime: null });
     }
     if (!messages.length) {
-      // 旧版 ChatGPT 的类名兜底：用户消息 + Markdown 回答
-      const users = Array.from(page.querySelectorAll('[class~="group/user-message"]'));
-      const answers = Array.from(page.querySelectorAll('[class*="MarkdownRoot"]'));
-      for (const node of users) {
-        const text = cleanNodeText(node);
-        if (text) messages.push({ role: 'user', text, status: '', messageId: '', createTime: null });
+      // 旧版与新版 ChatGPT 的 DOM 兜底：按文档顺序配对用户消息与助手回答
+      const users = firstOuterDomMatches(page, [
+        '[class~="group/user-message"]',
+        '[data-accepted-prompt-id]',
+        '[data-content-search-unit-key$=":user"]'
+      ]);
+      const answers = firstOuterDomMatches(page, [
+        '[data-response-body]',
+        '[class*="MarkdownRoot"]',
+        '[data-chatgpt-assistant-response]'
+      ]);
+      const combined = [
+        ...users.map((node) => ({ role: 'user', node })),
+        ...answers.map((node) => ({ role: 'assistant', node }))
+      ];
+      if (combined.length > 1 && typeof combined[0].node.compareDocumentPosition === 'function') {
+        combined.sort((a, b) => {
+          if (a.node === b.node) return 0;
+          const rel = a.node.compareDocumentPosition(b.node);
+          if (rel & 4) return -1;
+          if (rel & 2) return 1;
+          return 0;
+        });
       }
-      for (const node of answers) {
-        const text = cleanNodeText(node);
-        if (text) messages.push({ role: 'assistant', text, status: '', messageId: '', createTime: null });
+      for (const entry of combined) {
+        const text = cleanNodeText(entry.node);
+        if (text) messages.push({ role: entry.role, text, status: '', messageId: '', createTime: null });
       }
     }
     const title = String((page.title || '').replace(/\s*[|｜-]\s*ChatGPT\s*$/i, '')).trim();
@@ -789,7 +822,7 @@
     const id = conversationId(href);
     if (!id) return null;
     const nodes = Array.from(page.querySelectorAll('[data-message-author-role="user"]'))
-      .concat(Array.from(page.querySelectorAll('[class~="group/user-message"]')));
+      .concat(firstOuterDomMatches(page, ['[class~="group/user-message"]', '[data-accepted-prompt-id]']));
     for (const node of nodes.slice(0, 5)) {
       const parsed = parseNamingMessage(cleanNodeText(node));
       if (parsed) return { ...parsed, conversationId: id };

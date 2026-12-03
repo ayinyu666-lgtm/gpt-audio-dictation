@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.5.3 - 2026-12-03
+
+- Fixed desktop live transcript saving and DOM archive fallback after ChatGPT's web DOM overhaul removed `MarkdownRoot` and `.markdown`:
+  - `extension/page-hook.js`: extract assistant answers via priority selectors (`[data-response-body]` first, with fallbacks to `[class*="MarkdownRoot"]`, `[data-message-author-role="assistant"] .markdown`, `[data-chatgpt-assistant-response]`, and `[data-message-author-role="assistant"]`) and strip `.sr-only`, `[data-conversation-role]`, and `[data-markdown-copy="exclude"]` wrapper artifacts.
+  - `extension/page-hook.js`: expanded generating-state detection in `processSaveQueue()` (`停止生成` / `停止流式传输` / `Stop generating` / `Stop streaming` / `[data-testid="stop-button"]`).
+  - `extension/archive-import.js`: updated `scrapeVisibleConversation()` and `readVisibleNamingMessage()` fallback to pair new-DOM user/assistant elements in document order instead of relying solely on removed `MarkdownRoot` classes.
+
 ## 1.5.2 - 2026-12-03
 
 - Fixed desktop extension session binding across tabs and slow conversation creation:

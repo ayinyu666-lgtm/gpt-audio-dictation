@@ -1454,6 +1454,19 @@
    */
   const USER_MESSAGE_SELECTOR = gemini?.userSelector || '[class~="group/user-message"]';
   const ANSWER_TEXT_SELECTOR = gemini?.answerSelector || '[class*="MarkdownRoot"]';
+  const CHATGPT_USER_SELECTORS = [
+    '[class~="group/user-message"]',
+    '[data-accepted-prompt-id]',
+    '[data-message-author-role="user"]',
+    '[data-content-search-unit-key$=":user"]'
+  ];
+  const CHATGPT_ANSWER_SELECTORS = [
+    '[data-response-body]',
+    '[class*="MarkdownRoot"]',
+    '[data-message-author-role="assistant"] .markdown',
+    '[data-chatgpt-assistant-response]',
+    '[data-message-author-role="assistant"]'
+  ];
   const COMPOSER_SELECTOR = 'div.ProseMirror[contenteditable="true"]';
 
   function outerMatches(selector) {
@@ -1463,11 +1476,20 @@
     });
   }
 
+  function firstOuterMatches(selectors) {
+    for (const selector of selectors) {
+      const found = outerMatches(selector);
+      if (found.length) return found;
+    }
+    return [];
+  }
+
   function cleanNodeText(node) {
     if (!node) return '';
     try {
       const clone = node.cloneNode(true);
-      clone.querySelectorAll('button, [role="button"], svg').forEach((item) => item.remove());
+      clone.querySelectorAll('button, [role="button"], svg, .sr-only, [data-conversation-role], [data-markdown-copy="exclude"]')
+        .forEach((item) => item.remove());
       return String(clone.innerText || clone.textContent || '').trim();
     } catch {
       return String(node.innerText || node.textContent || '').trim();
@@ -1508,8 +1530,8 @@
    * 配成一轮。保存队列按轮次取值，积压多段时也不会全部拿最后一条回答。
    */
   function chatTurns() {
-    const users = outerMatches(USER_MESSAGE_SELECTOR);
-    const answers = outerMatches(ANSWER_TEXT_SELECTOR);
+    const users = gemini ? outerMatches(USER_MESSAGE_SELECTOR) : firstOuterMatches(CHATGPT_USER_SELECTORS);
+    const answers = gemini ? outerMatches(ANSWER_TEXT_SELECTOR) : firstOuterMatches(CHATGPT_ANSWER_SELECTORS);
     // 我们注入的任务提示词也是一条用户消息，绝不能让它被当成一段转录落盘
     const injectedFp = S.injectedText ? textFingerprint(S.injectedText) : '';
     const injectedLoose = S.injectedText ? looseFingerprint(S.injectedText) : '';
@@ -1667,7 +1689,10 @@
     }
 
     const turns = chatTurns();
-    const generating = gemini ? gemini.readUi().generating : !!buttonFor(['停止', 'Stop', 'Stopp']);
+    const generating = gemini
+      ? gemini.readUi().generating
+      : !!(buttonFor(['停止', '停止生成', '停止流式传输', 'Stop', 'Stop generating', 'Stop streaming', 'Stopp'])
+        || visibleMatch('[data-testid="stop-button"]'));
     let dirty = false;
 
     for (const job of candidates) {
