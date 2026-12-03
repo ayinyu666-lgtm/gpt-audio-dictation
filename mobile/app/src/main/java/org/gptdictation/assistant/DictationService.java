@@ -109,13 +109,21 @@ public final class DictationService extends AccessibilityService {
     private int geminiActivityWindowId = -1;
     private int otherGoogleActivityWindowId = -1;
     private long lastGeminiResourceTrace;
+    private static final long GEMINI_IDLE_REOPEN_MS = 1000L;
+    private static final long GEMINI_WAIT_SEND_ADOPT_MS = 3000L;
+    private static final int GEMINI_WAIT_RECORD_MAX_RECOVERIES = 2;
     private final GeminiRecordingStart geminiRecordingStart = new GeminiRecordingStart();
     private final GeminiRecordingRecovery geminiRecordingRecovery = new GeminiRecordingRecovery();
     private final GeminiRecordingRefresh geminiRecordingRefresh = new GeminiRecordingRefresh();
     private final GeminiOverlayPresence geminiOverlayPresence = new GeminiOverlayPresence();
+    private final GeminiDraftSubmitPolicy geminiDraftSubmit = new GeminiDraftSubmitPolicy();
     private boolean geminiDraftHeld;
     private boolean geminiOverlayVisible;
     private boolean geminiForegroundRecovery;
+    private long geminiIdleMicSince = -1;
+    private long lastGeminiDraftRefreshAt = -1;
+    private int geminiWaitRecordRecoveries;
+    private volatile long syntheticGestureAt;
     private long deadline, recordUntil, missingSince, incompleteSince = -1;
     private int duration, segment;
     private boolean inTick;
@@ -696,6 +704,8 @@ public final class DictationService extends AccessibilityService {
             if (deadline > 0) deadline += parked;
             if (recordUntil > 0) recordUntil += parked;
         }
+        manualTouchAt = 0;
+        geminiIdleMicSince = -1;
         softPaused = false; softPausedAt = 0;
         freezeDetector.reset();
         freezeDetector.observe(now);
@@ -789,11 +799,18 @@ public final class DictationService extends AccessibilityService {
         duration = seconds; segment = 0; missingSince = 0; incompleteSince = -1; windowId = -1; suspended = false; manualTouchAt = 0;
         sessionNamingGate.reset(); namingInFlight = false; pendingNamingText = null; namingTextForRun = null;
         namingWindowId = -1;
+        geminiActivityWindowId = -1;
+        otherGoogleActivityWindowId = -1;
         lastGeminiResourceTrace = 0;
+        lastGeminiDraftRefreshAt = -1;
+        syntheticGestureAt = 0;
         geminiRecordingStart.reset();
         geminiRecordingRecovery.reset();
         geminiRecordingRefresh.reset();
+        geminiDraftSubmit.reset();
         geminiDraftHeld = false;
+        geminiIdleMicSince = -1;
+        geminiWaitRecordRecoveries = 0;
         if (provider == DictationProvider.GEMINI) {
             draftSeen = null;
             draftChangedAt = 0;
@@ -850,6 +867,11 @@ public final class DictationService extends AccessibilityService {
      */
     private void enterRecording(long now, boolean adopted) {
         state = State.RECORDING; recordUntil = now + duration * 1000L; segment++;
+        manualTouchAt = 0;
+        geminiIdleMicSince = -1;
+        lastGeminiDraftRefreshAt = -1;
+        geminiWaitRecordRecoveries = 0;
+        geminiDraftSubmit.reset();
         geminiRecordingRecovery.reset();
         geminiRecordingRefresh.reset();
         recordingGuard.reset();
@@ -1097,13 +1119,17 @@ public final class DictationService extends AccessibilityService {
         abandonCapture();
         ProjectionService.stop(this);
         micProbe.stop();
-        state = State.IDLE; generation++; suspended = false; manualTouchAt = 0; namingInFlight = false;
+        state = State.IDLE; generation++; suspended = false; manualTouchAt = 0; syntheticGestureAt = 0; namingInFlight = false;
         pendingNamingText = null; deferredNamingAttempt = 0;
         softPaused = false; softPausedAt = 0;
         geminiRecordingStart.reset();
         geminiRecordingRecovery.reset();
         geminiRecordingRefresh.reset();
+        geminiDraftSubmit.reset();
         geminiDraftHeld = false;
+        geminiIdleMicSince = -1;
+        lastGeminiDraftRefreshAt = -1;
+        geminiWaitRecordRecoveries = 0;
         if (loop != null) handler.removeCallbacks(loop);
         if (kick != null) handler.removeCallbacks(kick);
         if (watchdog != null) handler.removeCallbacks(watchdog);
@@ -1129,38 +1155,99 @@ public final class DictationService extends AccessibilityService {
         return OverlayStatus.label(state != State.IDLE, softPaused);
     }
 
-    /** Gemini may stop listening and put the transcript in the editable field. */
-    private boolean holdGeminiDraft(Snapshot s, boolean draftSettled, long now) {
-        if (!s.recording && s.draft && !namingInFlight
-                && (geminiDraftHeld || (draftSettled && s.stop == null && s.send == null))) {
-            if (!geminiDraftHeld) {
-                geminiDraftHeld = true;
-                geminiRecordingRecovery.holdDraft();
-                geminiRecordingStart.reset();
-                if (state == State.RECORDING || state == State.WAIT_RECORD) {
-                    recordingGuard.reset();
-                    recordingReady = false;
-                    state = State.WAIT_SEND;
+    /** Gemini may stop listening with transcript left in the composer; auto-submit and keep going. */
+    private boolean handleGeminiDraft(AccessibilityNodeInfo root, GeminiAccessibility.Snapshot gemini,
+                                      Snapshot s, long now, boolean namingDraft) {
+        boolean hasActionableDraft = s.draft && !namingDraft && !namingInFlight;
+        GeminiDraftSubmitPolicy.Action action = geminiDraftSubmit.observe(
+                now, hasActionableDraft, s.draftText, s.recording,
+                s.stop != null || s.send != null, gemini.textSend != null,
+                state != State.ARMED || segment > 0);
+        if (action == GeminiDraftSubmitPolicy.Action.NONE) {
+            lastGeminiDraftRefreshAt = -1;
+            if (geminiDraftHeld) {
+                if (!s.recording && (s.draft || s.voice == null)) return true;
+                geminiDraftHeld = false;
+                if (geminiRecordingRecovery.draftResolved(s.recording)) {
+                    traceGemini("draft_resolved_recording");
+                    enterRecording(now, true);
+                    return true;
                 }
-                traceGemini("draft_waiting");
-                update("Gemini 输入框有未发送文字。发出或清空后，助手会继续");
+                waitingSince = now;
+                deadline = now + waitEntryTimeoutMs();
+                traceGemini("draft_resolved");
+                update("Gemini 草稿已处理，正在恢复录音");
+            }
+            return false;
+        }
+        if (action == GeminiDraftSubmitPolicy.Action.WAIT_SETTLE) {
+            return true;
+        }
+        if (action == GeminiDraftSubmitPolicy.Action.REFRESH_TREE) {
+            if (lastGeminiDraftRefreshAt < 0 || now - lastGeminiDraftRefreshAt >= 1000L) {
+                lastGeminiDraftRefreshAt = now;
+                String result = clearGeminiTreeCache(root);
+                traceGemini("draft_tree_refresh result=" + result);
             }
             return true;
         }
-        if (geminiDraftHeld) {
-            if (!s.recording && (s.draft || s.voice == null)) return true;
-            geminiDraftHeld = false;
-            if (geminiRecordingRecovery.draftResolved(s.recording)) {
-                traceGemini("draft_resolved_recording");
-                enterRecording(now, true);
-                return true;
+        if (action == GeminiDraftSubmitPolicy.Action.SUBMIT_NOW) {
+            lastGeminiDraftRefreshAt = -1;
+            AccessibilityNodeInfo freshRoot = providerRoot();
+            ActionResult result = ActionResult.NOT_READY;
+            if (freshRoot != null && DictationProvider.GEMINI.matchesWindowPackage(freshRoot.getPackageName())
+                    && freshRoot.getWindowId() == windowId) {
+                GeminiAccessibility.Snapshot fresh = GeminiAccessibility.scan(freshRoot);
+                if (fresh.textSend != null) {
+                    result = clickGemini(fresh.textSend, fresh, GeminiAccessibility.Action.TEXT_SEND, false);
+                }
             }
-            waitingSince = now;
-            deadline = now + waitEntryTimeoutMs();
-            traceGemini("draft_resolved");
-            update("Gemini 草稿已处理，正在恢复录音");
+            traceGemini("draft_auto_send result=" + result);
+            boolean attempted = result == ActionResult.SUCCESS || result == ActionResult.UNCERTAIN;
+            geminiDraftSubmit.onSubmitResult(now, s.draftText, attempted);
+            if (attempted) {
+                geminiDraftHeld = false;
+                manualTouchAt = 0;
+                geminiIdleMicSince = -1;
+                geminiRecordingRecovery.reset();
+                geminiRecordingStart.reset();
+                recordingGuard.reset();
+                recordingReady = false;
+                state = State.WAIT_SEND;
+                waitingSince = now;
+                deadline = now + waitEntryTimeoutMs();
+                update("检测到语音草稿，已自动发送并准备继续录音");
+            }
+            return true;
         }
-        return false;
+        if (!geminiDraftHeld) {
+            geminiDraftHeld = true;
+            geminiRecordingRecovery.holdDraft();
+            geminiRecordingStart.reset();
+            if (state == State.RECORDING || state == State.WAIT_RECORD) {
+                recordingGuard.reset();
+                recordingReady = false;
+                state = State.WAIT_SEND;
+            }
+            traceGemini("draft_waiting");
+            update("Gemini 草稿自动发送未成功，请发出或清空后继续");
+        }
+        return true;
+    }
+
+    private String clearGeminiTreeCache(AccessibilityNodeInfo root) {
+        String result = "unsupported";
+        if (Build.VERSION.SDK_INT >= 33 && root != null) {
+            try {
+                result = clearCachedSubtree(root) ? "cleared" : "rejected";
+            } catch (RuntimeException error) {
+                result = "failed";
+            }
+        }
+        windowCache = null;
+        windowCacheAt = 0;
+        lastSnapshot = null;
+        return result;
     }
 
     private void traceGemini(String event) {
@@ -1172,27 +1259,20 @@ public final class DictationService extends AccessibilityService {
 
     /** A contradictory tree is a reason to fetch fresh evidence, never permission to tap. */
     private boolean refreshGeminiRecordingTree(long now, AccessibilityNodeInfo root, Snapshot s) {
-        if (geminiRecordingRefresh.shouldTrace(now)) {
-            traceGemini("recording_wait uptime_ms=" + now + " remaining_ms=" + Math.max(0, deadline - now)
+        boolean contradictory = s.voice != null && (s.stop != null || s.send != null);
+        if ((state == State.WAIT_RECORD || contradictory) && geminiRecordingRefresh.shouldTrace(now)) {
+            long rem = (state == State.RECORDING || deadline <= 0) ? 0 : Math.max(0, deadline - now);
+            traceGemini("recording_wait uptime_ms=" + now + " remaining_ms=" + rem
                     + " mic=" + (s.voice != null) + " stop=" + (s.stop != null)
                     + " send=" + (s.send != null) + " draft=" + s.draft
                     + " recording=" + s.recording + " incomplete=" + s.incomplete
                     + " ambiguous=" + s.ambiguous);
         }
-        if (!geminiRecordingRefresh.shouldRefresh(now, deadline, !s.incomplete && !s.ambiguous,
+        long effectiveDeadline = (state == State.RECORDING || deadline <= 0) ? Long.MAX_VALUE : deadline;
+        if (!geminiRecordingRefresh.shouldRefresh(now, effectiveDeadline, !s.incomplete && !s.ambiguous,
                 s.voice != null, s.stop != null, s.send != null)) return false;
         geminiRecordingStart.interruptObservation();
-        String result = "unsupported";
-        if (Build.VERSION.SDK_INT >= 33) {
-            try {
-                result = clearCachedSubtree(root) ? "cleared" : "rejected";
-            } catch (RuntimeException error) {
-                result = "failed";
-            }
-        }
-        windowCache = null;
-        windowCacheAt = 0;
-        lastSnapshot = null;
+        String result = clearGeminiTreeCache(root);
         traceGemini("recording_tree_refresh uptime_ms=" + now + " result=" + result);
         // Even a rejected refresh must leave this contradictory snapshot unusable for clicks.
         // Keep the original deadline and retry budget; the next tick re-reads the live root.
@@ -1248,14 +1328,12 @@ public final class DictationService extends AccessibilityService {
             if (state == State.RECORDING) resetVisualContext(SystemClock.elapsedRealtime());
         }
         if (state != State.IDLE && state != State.ARMED && event.getEventType() == AccessibilityEvent.TYPE_TOUCH_INTERACTION_START) {
-            // Touching our own bubble is not the user touching ChatGPT. Without this
-            // check a tap both toggled the assistant and paused it, which is why the
-            // control felt like it "did not respond".
-            long sinceOverlayTouch = SystemClock.elapsedRealtime() - overlayTouchedAt;
-            if (sinceOverlayTouch > 1200) {
+            // Touching our own bubble or dispatching our own gesture is not the user touching the target app.
+            long nowTouch = SystemClock.elapsedRealtime();
+            if (nowTouch - overlayTouchedAt > 1200 && nowTouch - syntheticGestureAt > 1200) {
                 // A touch may be the user sending manually on purpose. Do not decide here:
                 // mark it and let the next scans see whether the recording actually ended.
-                manualTouchAt = SystemClock.elapsedRealtime();
+                manualTouchAt = nowTouch;
             }
         }
         // Throttle the event-driven re-post. See EVENT_KICK_MIN_MS: without this every
@@ -1639,6 +1717,7 @@ public final class DictationService extends AccessibilityService {
                 suspendedAt = 0;
             }
             abandonCapture(); lastCaptureAt = 0; recordingReady = false;
+            manualTouchAt = 0; geminiIdleMicSince = -1;
             recordingGuard.reset(); cropTracker.resetSession();
             if (detector != null) detector.resetDecisionOnly();
             if (adaptivePause != null) adaptivePause.beginSegment();
@@ -1718,7 +1797,9 @@ public final class DictationService extends AccessibilityService {
                 return;
             }
         }
-        if (gemini != null && state == State.WAIT_RECORD && refreshGeminiRecordingTree(now, root, s)) return;
+        if (gemini != null && (state == State.WAIT_RECORD || state == State.WAIT_SEND
+                || state == State.ARMED || state == State.RECORDING)
+                && refreshGeminiRecordingTree(now, root, s)) return;
         // A tree that could not be fully read is not evidence about the UI state.
         // Skipping the tick keeps a transient read from ending a good recording.
         //
@@ -1746,7 +1827,7 @@ public final class DictationService extends AccessibilityService {
             return;
         }
         incompleteSince = -1;
-        if (gemini != null && holdGeminiDraft(s, draftSettled, now)) return;
+        if (gemini != null && handleGeminiDraft(root, gemini, s, now, namingDraft)) return;
         if (state == State.ARMED) {
             if (DEBUG_VISIBILITY) {
                 diagBuf.append("  scan 语音=").append(s.voice != null)
@@ -1796,14 +1877,33 @@ public final class DictationService extends AccessibilityService {
                 if (gemini != null) traceGemini("recording_confirmed");
                 enterRecording(now, false);
             } else if (now >= deadline) {
+                if (gemini != null && geminiWaitRecordRecoveries < GEMINI_WAIT_RECORD_MAX_RECOVERIES) {
+                    geminiWaitRecordRecoveries++;
+                    String cleared = clearGeminiTreeCache(root);
+                    geminiRecordingStart.reset();
+                    geminiRecordingRefresh.reset();
+                    geminiRecordingRecovery.reset();
+                    manualTouchAt = 0;
+                    geminiIdleMicSince = -1;
+                    state = State.WAIT_SEND;
+                    waitingSince = now;
+                    deadline = now + TRANSITION_TIMEOUT;
+                    traceGemini("wait_record_recover attempt=" + geminiWaitRecordRecoveries + " cache=" + cleared);
+                    update("未确认进入录音，正在刷新界面并重新开麦");
+                    return;
+                }
                 pause(gemini != null && s.draft ? "Gemini 输入框还有未发送文字，已暂停；请检查草稿"
                         : "未确认进入录音态，已暂停；请检查界面");
-            } else if (gemini != null && geminiRecordingStart.canRetry(now,
-                    s.voice != null && s.stop == null && s.send == null && !s.draft)) {
-                ActionResult result = clickFresh(true, root);
-                geminiRecordingStart.retryResult(now,
-                        result == ActionResult.SUCCESS || result == ActionResult.UNCERTAIN);
-                traceGemini("microphone_retry result=" + result);
+            } else if (gemini != null) {
+                boolean pureIdle = s.voice != null && s.stop == null && s.send == null && !s.draft;
+                boolean ghostDirect = gemini.hasGhostRecordSendOnly()
+                        && geminiRecordingRefresh.canBypassGhostConflict(2);
+                if (geminiRecordingStart.canRetry(now, pureIdle || ghostDirect)) {
+                    ActionResult result = clickFresh(true, root, ghostDirect);
+                    geminiRecordingStart.retryResult(now,
+                            result == ActionResult.SUCCESS || result == ActionResult.UNCERTAIN);
+                    traceGemini("microphone_retry result=" + result + " ghost=" + ghostDirect);
+                }
             }
         } else if (state == State.RECORDING) {
             // The user is allowed to operate ChatGPT by hand at any time. A touch alone
@@ -1824,13 +1924,35 @@ public final class DictationService extends AccessibilityService {
                         .append(" voice=").append(s.voice != null).append('\n');
                 flushDiag();
             }
+            if (manual == ManualTouchPolicy.Action.PAUSE) {
+                // An incidental touch whose recording controls stayed live past the grace
+                // period must not linger and misclassify a future UI blip as manual submit.
+                manualTouchAt = 0;
+            }
             if (manual == ManualTouchPolicy.Action.TREAT_AS_SUBMIT) {
                 manualTouchAt = 0;
                 abandonCapture(); recordingReady = false;
-                geminiRecordingRecovery.reset();
+                if (gemini != null) geminiRecordingRecovery.waitForControls();
+                else geminiRecordingRecovery.reset();
                 state = State.WAIT_SEND; deadline = now + waitEntryTimeoutMs(); waitingSince = now;
                 update("第 " + segment + " 段由你手动发送；等待录音入口后继续录音");
                 return;
+            }
+            if (gemini != null) {
+                if (!s.recording && s.voice != null && s.stop == null && s.send == null && !s.draft) {
+                    if (geminiIdleMicSince < 0) geminiIdleMicSince = now;
+                    if (now - geminiIdleMicSince >= GEMINI_IDLE_REOPEN_MS) {
+                        geminiIdleMicSince = -1;
+                        recordingGuard.reset();
+                        abandonCapture();
+                        recordingReady = false;
+                        traceGemini("idle_mic_reopen");
+                        startRecording(now, root);
+                        return;
+                    }
+                } else {
+                    geminiIdleMicSince = -1;
+                }
             }
             // A user touch NEVER changes the run state by itself. The old code paused here
             // when the recording controls were still visible 1.2 s after the touch, which is
@@ -1933,7 +2055,9 @@ public final class DictationService extends AccessibilityService {
                         : "等待录音入口超时，已暂停；当前录音由你处理");
                 return;
             }
-            if (segment == 0 && s.recording && s.send != null && s.voice == null) {
+            if ((segment == 0 || (gemini != null && now - waitingSince >= GEMINI_WAIT_SEND_ADOPT_MS))
+                    && s.recording && s.send != null && s.voice == null) {
+                if (gemini != null && segment > 0) traceGemini("wait_send_adopt_recording");
                 enterRecording(now, true);
                 return;
             }
@@ -1985,6 +2109,8 @@ public final class DictationService extends AccessibilityService {
             pause("发送点击状态不明确，已停止以免重复操作；当前录音由你处理");
             return;
         }
+        manualTouchAt = 0;
+        geminiIdleMicSince = -1;
         geminiRecordingRecovery.reset();
         state = State.WAIT_SEND; deadline = now + waitEntryTimeoutMs(); waitingSince = now;
         String source = visualPause ? "检测到视觉波形停顿（试验）"
@@ -2080,6 +2206,8 @@ public final class DictationService extends AccessibilityService {
             namingInFlight = false;
             // After the click, new-chat labels can disappear before the voice entry returns.
             // Wait for that entry just as we do after sending any recorded segment.
+            manualTouchAt = 0;
+            geminiIdleMicSince = -1;
             geminiRecordingRecovery.reset();
             state = State.WAIT_SEND;
             waitingSince = SystemClock.elapsedRealtime();
@@ -2178,6 +2306,8 @@ public final class DictationService extends AccessibilityService {
         if (gemini) geminiRecordingRecovery.reset();
         ActionResult result = clickFresh(true, knownRoot);
         if (result == ActionResult.SUCCESS || (gemini && result == ActionResult.UNCERTAIN)) {
+            manualTouchAt = 0;
+            geminiIdleMicSince = -1;
             state = State.WAIT_RECORD; deadline = now + TRANSITION_TIMEOUT;
             if (gemini) {
                 geminiRecordingStart.reset();
@@ -2198,12 +2328,16 @@ public final class DictationService extends AccessibilityService {
         return clickFresh(voice, null);
     }
 
+    private ActionResult clickFresh(boolean voice, AccessibilityNodeInfo knownRoot) {
+        return clickFresh(voice, knownRoot, false);
+    }
+
     /**
      * @param knownRoot the tree this tick already read, when the caller has one. Passing
      *                  it avoids a second full window enumeration on every recording tick;
      *                  the enumeration walks every window and asks each for its root.
      */
-    private ActionResult clickFresh(boolean voice, AccessibilityNodeInfo knownRoot) {
+    private ActionResult clickFresh(boolean voice, AccessibilityNodeInfo knownRoot, boolean allowGhostDirectMicClick) {
         boolean useGemini = provider == DictationProvider.GEMINI;
         AccessibilityNodeInfo root = knownRoot != null && !useGemini ? knownRoot : providerRoot();
         if (root == null) return ActionResult.NOT_READY;
@@ -2223,7 +2357,8 @@ public final class DictationService extends AccessibilityService {
         if (useGemini) {
             GeminiAccessibility.Snapshot fresh = GeminiAccessibility.scan(root);
             return clickGemini(voice ? fresh.mic : fresh.recordingSend, fresh,
-                    voice ? GeminiAccessibility.Action.MIC : GeminiAccessibility.Action.RECORD_SEND);
+                    voice ? GeminiAccessibility.Action.MIC : GeminiAccessibility.Action.RECORD_SEND,
+                    voice && allowGhostDirectMicClick);
         }
         Snapshot fresh = scan(root);
         if (fresh.ambiguous) return ActionResult.ABORT;
@@ -2238,15 +2373,24 @@ public final class DictationService extends AccessibilityService {
     }
 
     private ActionResult clickGemini(AccessibilityNodeInfo target, GeminiAccessibility.Snapshot snapshot,
-                                    GeminiAccessibility.Action action) {
+                                     GeminiAccessibility.Action action) {
+        return clickGemini(target, snapshot, action, false);
+    }
+
+    private ActionResult clickGemini(AccessibilityNodeInfo target, GeminiAccessibility.Snapshot snapshot,
+                                     GeminiAccessibility.Action action, boolean allowGhostDirectMicClick) {
         if (target == null || target.getWindowId() != windowId) return ActionResult.NOT_READY;
         PowerManager power = (PowerManager)getSystemService(POWER_SERVICE);
         KeyguardManager lock = (KeyguardManager)getSystemService(KEYGUARD_SERVICE);
         if (!power.isInteractive() || lock.isKeyguardLocked()) return ActionResult.ABORT;
         try {
-            if (!GeminiAccessibility.actionReady(target, snapshot, action)) return ActionResult.NOT_READY;
+            if (!GeminiAccessibility.actionReady(target, snapshot, action, allowGhostDirectMicClick)) {
+                return ActionResult.NOT_READY;
+            }
             if (target.isClickable()) {
-                return target.performAction(AccessibilityNodeInfo.ACTION_CLICK) ? ActionResult.SUCCESS : ActionResult.UNCERTAIN;
+                boolean ok = target.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                traceGemini("click action=" + action + " mode=action_click ok=" + ok);
+                return ok ? ActionResult.SUCCESS : ActionResult.UNCERTAIN;
             }
             List<AccessibilityWindowInfo> visible = getWindows();
             if (visible == null) return ActionResult.NOT_READY;
@@ -2266,17 +2410,20 @@ public final class DictationService extends AccessibilityService {
             final int run = generation;
             final int window = windowId;
             final int part = segment;
+            syntheticGestureAt = SystemClock.elapsedRealtime();
             boolean dispatched = dispatchGesture(gesture, new GestureResultCallback() {
                 @Override public void onCancelled(GestureDescription gestureDescription) {
                     if (generation == run && state == waitingState && segment == part && window == windowId) {
                         if (waitingState == State.WAIT_RECORD) {
                             traceGemini("microphone_gesture_cancelled");
                         } else {
-                            pause("Gemini 发送点击被取消，请检查当前录音或草稿");
+                            traceGemini("send_gesture_cancelled");
+                            geminiRecordingRecovery.waitForControls();
                         }
                     }
                 }
             }, handler);
+            traceGemini("click action=" + action + " mode=gesture dispatched=" + dispatched);
             return dispatched ? ActionResult.SUCCESS : ActionResult.UNCERTAIN;
         } catch (RuntimeException error) {
             Log.w(TAG, "Gemini native action could not be dispatched", error);

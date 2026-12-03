@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — Android 0.9.11
+
+- Auto-submit settled Gemini voice drafts left in the composer (such as after native 8-second silence stop) and immediately resume recording.
+- Prefer direct `ACTION_CLICK` on clickable Compose parent wrappers inside Gemini controls and guard against stale touch classification, non-composer null children, and lingering `WAIT_RECORD`/`WAIT_SEND` stalls.
+
 ## Unreleased — Android 0.9.10
 
 - Count only dispatched Gemini microphone actions toward the startup retry limit; unavailable controls no longer exhaust retries.

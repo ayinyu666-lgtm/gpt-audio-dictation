@@ -8,15 +8,21 @@ public final class GeminiRecordingRefreshTest {
         check(!refresh.shouldRefresh(0, deadline, true, false, true, true), "a real recording needs no refresh");
         check(!refresh.shouldRefresh(0, deadline, false, true, false, true), "an incomplete or ambiguous tree cannot authorize the recovery");
         check(refresh.shouldRefresh(0, deadline, true, true, false, true), "the observed mic/send conflict permits one refresh");
+        check(refresh.refreshCount() == 1, "first refresh increments refreshCount");
+        check(!refresh.canBypassGhostConflict(2), "one refresh cannot bypass ghost conflict yet");
         check(!refresh.shouldRefresh(250, deadline, true, true, false, true), "a failed refresh is not repeated every tick");
         check(!refresh.shouldRefresh(999, deadline, true, true, true, false), "changing the conflicting control cannot bypass the limiter");
         check(refresh.shouldRefresh(1000, deadline, true, true, true, false), "a mic/stop conflict can be refreshed after one second");
+        check(refresh.refreshCount() == 2, "second refresh increments refreshCount");
+        check(refresh.canBypassGhostConflict(2), "two refreshes allow ghost-conflict direct click");
         check(!refresh.shouldRefresh(1500, deadline, true, true, false, false), "resolved evidence follows the normal start confirmation");
         check(refresh.shouldRefresh(19999, deadline, true, true, false, true), "a late conflict may be refreshed without changing the deadline");
         check(!refresh.shouldRefresh(20000, deadline, true, true, false, true), "the twenty-second deadline is enforced before any refresh");
         check(!refresh.shouldRefresh(21000, deadline, true, true, false, true), "an expired wait cannot be extended by refreshing");
 
         refresh.reset();
+        check(refresh.refreshCount() == 0, "reset clears refreshCount");
+        check(!refresh.canBypassGhostConflict(2), "reset revokes ghost-conflict bypass permission");
         GeminiRecordingStart start = new GeminiRecordingStart();
         start.attempted(0);
         check(refresh.shouldRefresh(2500, deadline, true, true, false, true), "a new wait has an independent refresh lease");
