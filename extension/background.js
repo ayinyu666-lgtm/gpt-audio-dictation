@@ -10,6 +10,36 @@
 
 const CHATGPT_MATCHES = ['https://chatgpt.com/*', 'https://chat.openai.com/*'];
 const WRITER_URL = 'http://127.0.0.1:8799';
+const RECORDER_KEY = 'gadActiveRecorderTabId';
+let activeRecorderTabFallback = null;
+
+async function getActiveRecorderTabId() {
+  if (chrome.storage?.session) {
+    try {
+      const r = await chrome.storage.session.get(RECORDER_KEY);
+      return typeof r?.[RECORDER_KEY] === 'number' ? r[RECORDER_KEY] : null;
+    } catch { /* fall back to memory */ }
+  }
+  return activeRecorderTabFallback;
+}
+
+async function setActiveRecorderTabId(tabId) {
+  const next = typeof tabId === 'number' ? tabId : null;
+  activeRecorderTabFallback = next;
+  if (chrome.storage?.session) {
+    try {
+      if (next === null) await chrome.storage.session.remove(RECORDER_KEY);
+      else await chrome.storage.session.set({ [RECORDER_KEY]: next });
+    } catch { /* ignore */ }
+  }
+}
+
+chrome.tabs?.onRemoved?.addListener((tabId) => {
+  (async () => {
+    const activeId = await getActiveRecorderTabId();
+    if (activeId === tabId) await setActiveRecorderTabId(null);
+  })();
+});
 
 chrome.action.onClicked.addListener(async (tab) => {
   if (!tab || !tab.id) return;
@@ -49,9 +79,41 @@ async function postToWriter(path, payload, timeoutMs = 6000, headers = {}) {
   }
 }
 
-// 一个监听器管三种消息：落盘转发、状态转发、探测本地服务
-chrome.runtime.onMessage.addListener((msg, _sender, respond) => {
+// 一个监听器管多种消息：落盘转发、状态转发、探测本地服务、跨标签录音锁
+chrome.runtime.onMessage.addListener((msg, sender, respond) => {
   if (!msg || !msg.type) return undefined;
+
+  if (msg.type === 'claimRecorder') {
+    (async () => {
+      const tabId = typeof sender?.tab?.id === 'number' ? sender.tab.id : null;
+      const prevId = await getActiveRecorderTabId();
+      if (prevId !== null && prevId !== tabId) {
+        try {
+          await chrome.tabs.sendMessage(prevId, {
+            type: 'yieldRecorder',
+            reason: '另一标签页已开始自动听写，本页已自动停止'
+          });
+        } catch {
+          // 旧标签页可能已关闭或刷新，忽略
+        }
+      }
+      if (tabId !== null) await setActiveRecorderTabId(tabId);
+      respond({ ok: true, previousTabId: prevId, activeTabId: tabId });
+    })();
+    return true;
+  }
+
+  if (msg.type === 'releaseRecorder') {
+    (async () => {
+      const tabId = typeof sender?.tab?.id === 'number' ? sender.tab.id : null;
+      const activeId = await getActiveRecorderTabId();
+      if (activeId !== null && (tabId === null || activeId === tabId)) {
+        await setActiveRecorderTabId(null);
+      }
+      respond({ ok: true });
+    })();
+    return true;
+  }
 
   if (msg.type === 'relaySave') {
     (async () => {

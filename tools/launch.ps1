@@ -31,7 +31,7 @@ $writerDir = Join-Path $root 'writer'
 $writerBat = Join-Path $writerDir 'start-writer.bat'
 $writerCfg = Join-Path $writerDir 'config.json'
 $url       = 'https://chatgpt.com/'
-$extName   = 'gpt-auto-dictation'
+$extName   = 'gpt-(?:auto|audio)-dictation|GPT Audio Dictation'
 
 # The local save service is optional, but starting it here means the panel shows
 # "online" the moment the user ticks the save box, instead of them having to remember
@@ -125,7 +125,8 @@ function Get-ExtensionState {
       if ($parsed -and $parsed.extensions -and $parsed.extensions.settings) {
         foreach ($prop in $parsed.extensions.settings.PSObject.Properties) {
           $path = [string]$prop.Value.path
-          if ($path -and ($path -like "*$extName*")) {
+          $manifestName = [string]$prop.Value.manifest.name
+          if (($path -and ($path -match $extName)) -or ($manifestName -and ($manifestName -match $extName))) {
             $found.Installed = $true
             $found.Profile = (Split-Path $p -Leaf)
             $found.Id = $prop.Name

@@ -457,3 +457,444 @@ test('ChatGPT uses the visible microphone when a hidden duplicate comes first', 
   assert.equal(page.snapshot().state, 'recording');
   assert.equal(page.counts().starts, 1);
 });
+
+test('slow first-prompt route promotion after 12s preserves dictation without stopping', async () => {
+  const page = mockPage({ pathname: '/', sendPrompt: true, promotePrompt: false, reportNavigation: true });
+  page.command('start');
+  await page.advanceBy(2500);
+  assert.equal(page.counts().sends, 1);
+  assert.equal(page.snapshot().running, true);
+
+  // Server takes 12s (> old 8s SEND_CLEAR_WAIT_MS) to assign /c/<id>
+  await page.advanceBy(12000);
+  assert.equal(page.snapshot().running, true);
+  page.navigate('/c/slow-created-chat', { keepComposer: true, navigationType: 'push' });
+  page.enableDictation();
+  await page.advanceBy(500);
+  assert.equal(page.snapshot().running, true);
+  assert.equal(page.snapshot().state, 'recording');
+  assert.equal(page.counts().starts, 1);
+});
+
+test('provisional conversation ID resolving via pushState preserves dictation', async () => {
+  const id = 'f7abcd11-cbab-4e66-8ae6-934aa9ababe0';
+  const page = mockPage({
+    pathname: '/', sendPrompt: true, reportNavigation: true,
+    promotePrompt: '/c/local-chatgpt%3A' + id
+  });
+  page.command('start');
+  await page.advanceBy(2500);
+  assert.equal(page.counts().sends, 1);
+  page.navigate('/c/' + id, { keepComposer: true, navigationType: 'push' });
+  page.enableDictation();
+  await page.advanceBy(400);
+  assert.equal(page.snapshot().running, true);
+  assert.equal(page.snapshot().state, 'recording');
+});
+
+test('project route (/g/.../project -> /g/.../c/<id>) injects prompt and keeps recording', async () => {
+  const page = mockPage({
+    pathname: '/g/g-p-demo123/project',
+    sendPrompt: true,
+    promotePrompt: '/g/g-p-demo123/c/proj-chat-1',
+    reportNavigation: true
+  });
+  page.command('start');
+  await page.advanceBy(2500);
+  assert.equal(page.counts().sends, 1);
+  assert.equal(page.snapshot().running, true);
+  assert.match(page.snapshot().url, /\/g\/g-p-demo123\/c\/proj-chat-1$/);
+
+  page.enableDictation();
+  await page.advanceBy(500);
+  assert.equal(page.snapshot().state, 'recording');
+  assert.equal(page.counts().starts, 1);
+});
+
+test('zero-opacity or aria-hidden duplicate buttons are skipped in favor of visible composer-form button', async () => {
+  let time = 100000;
+  let timerId = 0;
+  const timers = new Map();
+  const location = new URL('/c/scope-test', 'https://fixture.invalid');
+  let receiveMessage;
+  let ui = 'idle';
+  let formStarts = 0;
+  let offFormStarts = 0;
+  const stream = {};
+
+  const zeroOpacityMic = {
+    disabled: false,
+    _style: { opacity: '0', display: 'block', visibility: 'visible', pointerEvents: 'auto' },
+    getClientRects: () => [{ width: 20, height: 20 }],
+    getBoundingClientRect: () => ({ width: 20, height: 20 }),
+    closest: () => null,
+    getAttribute: () => null,
+    click() { throw new Error('Clicked zero-opacity mic'); }
+  };
+  const ariaHiddenMic = {
+    disabled: false,
+    _style: { opacity: '1', display: 'block', visibility: 'visible', pointerEvents: 'auto' },
+    getClientRects: () => [{ width: 20, height: 20 }],
+    getBoundingClientRect: () => ({ width: 20, height: 20 }),
+    closest: (sel) => (sel.includes('aria-hidden') ? {} : null),
+    getAttribute: () => null,
+    click() { throw new Error('Clicked aria-hidden mic'); }
+  };
+  const offFormVisibleMic = {
+    disabled: false,
+    _style: { opacity: '1', display: 'block', visibility: 'visible', pointerEvents: 'auto' },
+    getClientRects: () => [{ width: 20, height: 20 }],
+    getBoundingClientRect: () => ({ width: 20, height: 20 }),
+    closest: () => null,
+    getAttribute: () => null,
+    click() { offFormStarts += 1; }
+  };
+  const realFormMic = {
+    disabled: false,
+    _style: { opacity: '1', display: 'block', visibility: 'visible', pointerEvents: 'auto' },
+    getClientRects: () => [{ width: 20, height: 20 }],
+    getBoundingClientRect: () => ({ width: 20, height: 20 }),
+    closest: () => null,
+    getAttribute: () => null,
+    click() {
+      formStarts += 1;
+      ui = 'recording';
+      navigator.mediaDevices.getUserMedia({ audio: true });
+    }
+  };
+  const formScope = {
+    querySelector(sel) { return sel === 'button[aria-label="听写"]' && ui === 'idle' ? realFormMic : null; },
+    querySelectorAll(sel) { return sel === 'button[aria-label="听写"]' && ui === 'idle' ? [realFormMic] : []; }
+  };
+  const composer = {
+    innerText: '',
+    focus() {},
+    getClientRects: () => [{ width: 200, height: 40 }],
+    getBoundingClientRect: () => ({ width: 200, height: 40 }),
+    closest: (sel) => (sel === 'form' ? formScope : null)
+  };
+  const stopBtn = {
+    disabled: false,
+    getClientRects: () => [{ width: 20, height: 20 }],
+    getAttribute: () => null,
+    click() { ui = 'idle'; }
+  };
+  const navigator = { mediaDevices: { getUserMedia: () => Promise.resolve(stream) } };
+  const document = {
+    visibilityState: 'visible',
+    body: { innerText: '' },
+    addEventListener() {},
+    querySelector(sel) {
+      if (sel.includes('contenteditable')) return composer;
+      if (sel === 'button[aria-label="听写"]' && ui === 'idle') return zeroOpacityMic;
+      if (sel === 'button[aria-label="停止听写"]' && ui === 'recording') return stopBtn;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === 'button[aria-label="听写"]' && ui === 'idle') {
+        return [zeroOpacityMic, ariaHiddenMic, offFormVisibleMic, realFormMic];
+      }
+      return [];
+    }
+  };
+  const window = {
+    getComputedStyle: (el) => el?._style || { display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto' },
+    addEventListener(type, cb) { if (type === 'message') receiveMessage = cb; },
+    postMessage() {},
+    AudioContext: class {
+      sampleRate = 48000;
+      resume() { return Promise.resolve(); }
+      createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+      createAnalyser() { return { disconnect() {}, getFloatTimeDomainData(b) { b.fill(0.01); } }; }
+    }
+  };
+  const localStorage = { length: 0, getItem: () => null, setItem() {}, removeItem() {} };
+  const schedule = (cb, delay, interval = 0) => {
+    const id = ++timerId;
+    timers.set(id, { cb, at: time + delay, interval });
+    return id;
+  };
+  const clear = (id) => timers.delete(id);
+  runInNewContext(hook, {
+    window, document, navigator, location, localStorage, URL,
+    Date: class extends Date { static now() { return time; } },
+    setTimeout: schedule,
+    setInterval: (cb, delay) => schedule(cb, delay, delay),
+    clearTimeout: clear,
+    clearInterval: clear
+  });
+  receiveMessage({ data: { __gad: true, dir: 'main', type: 'config', payload: { saveEnabled: false } } });
+  receiveMessage({ data: { __gad: true, dir: 'main', type: 'start' } });
+  const until = time + 1000;
+  await new Promise(setImmediate);
+  for (;;) {
+    const next = [...timers.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+    if (!next || next[1].at > until) break;
+    const [id, timer] = next;
+    time = timer.at;
+    if (timer.interval) timer.at += timer.interval;
+    else timers.delete(id);
+    timer.cb();
+    await new Promise(setImmediate);
+  }
+  assert.equal(formStarts, 1);
+  assert.equal(offFormStarts, 0);
+  assert.equal(window.__gadMain.api.snapshot().state, 'recording');
+});
+
+test('watchdog does not double-run finalizingTick while waiting 7s for slow send clear', async () => {
+  let time = 100000;
+  let timerId = 0;
+  const timers = new Map();
+  const location = new URL('/c/watchdog-test', 'https://fixture.invalid');
+  let receiveMessage;
+  let ui = 'idle';
+  let sendClicks = 0;
+  let watchdogRestarts = 0;
+  const stream = {};
+  const composer = { innerText: '', focus() {} };
+  const mic = {
+    disabled: false,
+    getAttribute: () => null,
+    click() {
+      ui = 'recording';
+      navigator.mediaDevices.getUserMedia({ audio: true });
+    }
+  };
+  const stopBtn = { getAttribute: () => null, click() { ui = 'idle'; } };
+  const sendBtn = {
+    disabled: false,
+    getAttribute: () => null,
+    click() {
+      sendClicks += 1;
+      ui = 'idle';
+      // Clear composer after 6.5s (> 5s old watchdog threshold, < 8s SEND_CLEAR_WAIT_MS)
+      schedule(() => { composer.innerText = ''; }, 6500);
+    }
+  };
+  const navigator = { mediaDevices: { getUserMedia: () => Promise.resolve(stream) } };
+  const document = {
+    visibilityState: 'visible',
+    body: { innerText: '' },
+    addEventListener() {},
+    querySelector(sel) {
+      if (sel.includes('contenteditable')) return composer;
+      if (sel === 'button[aria-label="听写"]' && ui === 'idle') return mic;
+      if (sel === 'button[aria-label="停止听写"]' && ui === 'recording') return stopBtn;
+      if (sel === '[data-testid="send-button"]') return sendBtn;
+      return null;
+    },
+    querySelectorAll: () => []
+  };
+  const window = {
+    addEventListener(type, cb) { if (type === 'message') receiveMessage = cb; },
+    postMessage(data) {
+      if (data?.type === 'log' && String(data.payload?.message || '').includes('自动重启')) {
+        watchdogRestarts += 1;
+      }
+    },
+    AudioContext: class {
+      sampleRate = 48000;
+      resume() { return Promise.resolve(); }
+      createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+      createAnalyser() { return { disconnect() {}, getFloatTimeDomainData(b) { b.fill(0.08); } }; }
+    }
+  };
+  const localStorage = { length: 0, getItem: () => null, setItem() {}, removeItem() {} };
+  const schedule = (cb, delay, interval = 0) => {
+    const id = ++timerId;
+    timers.set(id, { cb, at: time + delay, interval });
+    return id;
+  };
+  const clear = (id) => timers.delete(id);
+  runInNewContext(hook, {
+    window, document, navigator, location, localStorage, URL,
+    Date: class extends Date { static now() { return time; } },
+    setTimeout: schedule,
+    setInterval: (cb, delay) => schedule(cb, delay, delay),
+    clearTimeout: clear,
+    clearInterval: clear
+  });
+  receiveMessage({ data: { __gad: true, dir: 'main', type: 'config', payload: {
+    saveEnabled: false, maxSegmentSec: 20, minSpeechSec: 1, minSegmentSec: 2, pauseCeilMs: 500, pauseFloorMs: 200
+  } } });
+  receiveMessage({ data: { __gad: true, dir: 'main', type: 'start' } });
+
+  const advance = async (ms) => {
+    const until = time + ms;
+    await new Promise(setImmediate);
+    for (;;) {
+      const next = [...timers.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+      if (!next || next[1].at > until) break;
+      const [id, timer] = next;
+      time = timer.at;
+      if (timer.interval) timer.at += timer.interval;
+      else timers.delete(id);
+      timer.cb();
+      await new Promise(setImmediate);
+    }
+    time = until;
+  };
+
+  await advance(1000);
+  assert.equal(window.__gadMain.api.snapshot().state, 'recording');
+  // Simulate slow transcription: page ends dictation with draft still in box
+  ui = 'idle';
+  composer.innerText = 'delayed segment text';
+  await advance(7500);
+  assert.equal(watchdogRestarts, 0);
+  assert.equal(sendClicks, 1);
+  assert.equal(window.__gadMain.api.snapshot().sentCount, 1);
+});
+
+test('background service worker enforces a single active recorder tab via claimRecorder/yieldRecorder', async () => {
+  const bgSource = readFileSync(new URL('../../extension/background.js', import.meta.url), 'utf8');
+  let onMessageCb = null;
+  let onRemovedCb = null;
+  const sessionStore = new Map();
+  const sentToTabs = [];
+  const chrome = {
+    action: { onClicked: { addListener() {} } },
+    runtime: {
+      onStartup: { addListener() {} },
+      onInstalled: { addListener() {} },
+      onMessage: { addListener(cb) { onMessageCb = cb; } }
+    },
+    storage: {
+      local: { get: async () => ({}) },
+      session: {
+        get: async (k) => ({ [k]: sessionStore.get(k) }),
+        set: async (obj) => { for (const [k, v] of Object.entries(obj)) sessionStore.set(k, v); },
+        remove: async (k) => { sessionStore.delete(k); }
+      }
+    },
+    tabs: {
+      onRemoved: { addListener(cb) { onRemovedCb = cb; } },
+      async sendMessage(tabId, msg) { sentToTabs.push({ tabId, msg }); }
+    }
+  };
+  runInNewContext(bgSource, { chrome, fetch: async () => ({ ok: false }), URL, Blob: undefined, setTimeout, AbortSignal });
+  const dispatch = (msg, tabId) => new Promise((resolve) => {
+    const keepOpen = onMessageCb(msg, { tab: { id: tabId } }, resolve);
+    if (!keepOpen) resolve(undefined);
+  });
+
+  const c1 = await dispatch({ type: 'claimRecorder' }, 101);
+  assert.equal(c1.activeTabId, 101);
+  assert.equal(sentToTabs.length, 0);
+
+  const c2 = await dispatch({ type: 'claimRecorder' }, 202);
+  assert.equal(c2.previousTabId, 101);
+  assert.equal(c2.activeTabId, 202);
+  assert.equal(sentToTabs.length, 1);
+  assert.equal(sentToTabs[0].tabId, 101);
+  assert.equal(sentToTabs[0].msg.type, 'yieldRecorder');
+
+  // Closing an unrelated tab keeps 202 active; closing 202 clears the lock.
+  onRemovedCb(101);
+  await new Promise(setImmediate);
+  const c3 = await dispatch({ type: 'claimRecorder' }, 303);
+  assert.equal(c3.previousTabId, 202);
+  onRemovedCb(303);
+  await new Promise(setImmediate);
+  const c4 = await dispatch({ type: 'claimRecorder' }, 404);
+  assert.equal(c4.previousTabId, null);
+});
+
+test('custom stop reason updates last log in page-hook', async () => {
+  const page = mockPage();
+  page.command('start');
+  await page.advanceBy(1000);
+  page.command('stop', { reason: '另一标签页已开始自动听写，本页已自动停止' });
+  await page.advanceBy(200);
+  assert.equal(page.snapshot().running, false);
+  assert.equal(page.snapshot().state, 'off');
+});
+
+test('processSaveQueue does not hijack a pending root job created by another tab', async () => {
+  let time = 100000;
+  let timerId = 0;
+  const timers = new Map();
+  const location = new URL('/c/other-tab-chat', 'https://fixture.invalid');
+  const foreignJob = {
+    saveId: 's-foreign-root-1',
+    index: 1,
+    at: 99000,
+    url: 'https://fixture.invalid/',
+    routeKey: 'https://fixture.invalid/',
+    tabSessionId: 't-other-tab-xyz',
+    queuedAt: 99000,
+    sessionStart: 99000,
+    durationSec: 10,
+    speechSec: 5,
+    course: 'TestCourse',
+    subDir: '',
+    userOrdinal: 1,
+    userFingerprint: '',
+    userLooseFingerprint: '',
+    userFingerprintSource: '',
+    blocked: false,
+    lastError: ''
+  };
+  const storageMap = new Map([['gad.pageSaveJob.v1:' + foreignJob.saveId, JSON.stringify(foreignJob)]]);
+  const localStorage = {
+    get length() { return storageMap.size; },
+    key: (i) => Array.from(storageMap.keys())[i],
+    getItem: (k) => storageMap.get(k) ?? null,
+    setItem: (k, v) => storageMap.set(k, String(v)),
+    removeItem: (k) => storageMap.delete(k)
+  };
+  // Object.keys(localStorage) is used in restoreSaveQueue()
+  Object.defineProperty(localStorage, 'gad.pageSaveJob.v1:' + foreignJob.saveId, {
+    enumerable: true,
+    get: () => storageMap.get('gad.pageSaveJob.v1:' + foreignJob.saveId)
+  });
+  let receiveMessage;
+  const document = {
+    visibilityState: 'visible',
+    body: { innerText: '' },
+    addEventListener() {},
+    querySelector: () => null,
+    querySelectorAll: () => []
+  };
+  const window = {
+    addEventListener(type, cb) { if (type === 'message') receiveMessage = cb; },
+    postMessage() {},
+    AudioContext: class {
+      sampleRate = 48000;
+      resume() { return Promise.resolve(); }
+      createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+      createAnalyser() { return { disconnect() {}, getFloatTimeDomainData() {} }; }
+    }
+  };
+  const navigator = { mediaDevices: { getUserMedia: async () => ({}) } };
+  const schedule = (cb, delay, interval = 0) => {
+    const id = ++timerId;
+    timers.set(id, { cb, at: time + delay, interval });
+    return id;
+  };
+  runInNewContext(hook, {
+    window, document, navigator, location, localStorage, URL,
+    Date: class extends Date { static now() { return time; } },
+    setTimeout: schedule,
+    setInterval: (cb, delay) => schedule(cb, delay, delay),
+    clearTimeout: (id) => timers.delete(id),
+    clearInterval: (id) => timers.delete(id)
+  });
+  receiveMessage({ data: { __gad: true, dir: 'main', type: 'config', payload: { saveEnabled: true } } });
+  const until = time + 3500;
+  await new Promise(setImmediate);
+  for (;;) {
+    const next = [...timers.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+    if (!next || next[1].at > until) break;
+    const [id, timer] = next;
+    time = timer.at;
+    if (timer.interval) timer.at += timer.interval;
+    else timers.delete(id);
+    timer.cb();
+    await new Promise(setImmediate);
+  }
+  const stored = JSON.parse(storageMap.get('gad.pageSaveJob.v1:' + foreignJob.saveId));
+  assert.equal(stored.routeKey, 'https://fixture.invalid/');
+  assert.equal(stored.tabSessionId, 't-other-tab-xyz');
+});

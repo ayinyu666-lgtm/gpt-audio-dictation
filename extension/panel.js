@@ -1744,8 +1744,16 @@
     else if (d.type === 'settings') { settings = { ...settings, ...d.payload }; saveSettings(); render(); }
     else if (d.type === 'running') {
       // 停止后 hook 会立刻推一次；面板必须跟着变，否则看起来像没停
-      if (status) { status.running = !!d.payload.running; }
-      if (!d.payload.running && status) { status.state = 'off'; status.stateLabel = '已停止'; status.segMs = 0; }
+      const running = !!(d.payload && d.payload.running);
+      if (status) { status.running = running; }
+      if (!running && status) { status.state = 'off'; status.stateLabel = '已停止'; status.segMs = 0; }
+      if (ISOLATED && chrome.runtime && chrome.runtime.sendMessage) {
+        try {
+          chrome.runtime.sendMessage({ type: running ? 'claimRecorder' : 'releaseRecorder' }, () => {
+            void chrome.runtime.lastError;
+          });
+        } catch { /* 忽略 */ }
+      }
       render();
     }
     else if (d.type === 'save') { relaySave(d.payload); }
@@ -1781,11 +1789,24 @@
 
   if (ISOLATED) {
     chrome.runtime.onMessage.addListener((msg) => {
-      if (!msg || msg.type !== 'togglePanel') return;
-      settings.showPanel = !settings.showPanel;
-      host.style.display = settings.showPanel ? '' : 'none';
-      saveSettings();
-      if (settings.showPanel) keepClearSoon();
+      if (!msg || !msg.type) return;
+      if (msg.type === 'togglePanel') {
+        settings.showPanel = !settings.showPanel;
+        host.style.display = settings.showPanel ? '' : 'none';
+        saveSettings();
+        if (settings.showPanel) keepClearSoon();
+      } else if (msg.type === 'yieldRecorder') {
+        const reason = String(msg.reason || '另一标签页已开始自动听写，本页已自动停止');
+        send('stop', { reason });
+        log_local('warn', reason);
+      }
+    });
+    window.addEventListener('pagehide', () => {
+      if (status && status.running && chrome.runtime && chrome.runtime.sendMessage) {
+        try {
+          chrome.runtime.sendMessage({ type: 'releaseRecorder' }, () => { void chrome.runtime.lastError; });
+        } catch { /* 忽略 */ }
+      }
     });
   }
 

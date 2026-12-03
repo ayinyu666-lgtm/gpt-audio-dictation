@@ -17,6 +17,7 @@ import org.json.JSONObject;
 final class Diagnostics {
     private static final int MAX_NODES = 1200;
     private static final int MAX_BYTES = 8 * 1024 * 1024;
+    static final int MAX_KEEP_FILES = 12;
     private static final long INTERVAL = 1000;
     private DictationProvider provider = DictationProvider.CHATGPT;
     private FileOutputStream out;
@@ -26,6 +27,10 @@ final class Diagnostics {
     private long eventWindow;
     private String status = "未开始";
     private String filename;
+
+    static void pruneOldFiles(File dir) {
+        DiagnosticLogFiles.pruneOldFiles(dir, MAX_KEEP_FILES - 1);
+    }
 
     String status() { return status; }
     void start(Context context, DictationProvider selectedProvider) {
@@ -39,6 +44,7 @@ final class Diagnostics {
             name.append(".jsonl");
             File dir = new File(context.getFilesDir(), "diagnostics");
             if (!dir.isDirectory() && !dir.mkdirs()) throw new java.io.IOException("directory");
+            pruneOldFiles(dir);
             File file = new File(dir, name.toString());
             if (!file.createNewFile()) throw new java.io.IOException("collision");
             out = new FileOutputStream(file, false); started = SystemClock.elapsedRealtime(); lastSample = -INTERVAL; bytesWritten = 0; events = 0; eventWindow = -1; eventCount = 0; droppedEvents = 0;

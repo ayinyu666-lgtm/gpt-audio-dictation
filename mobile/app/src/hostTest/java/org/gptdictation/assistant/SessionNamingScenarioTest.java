@@ -93,11 +93,30 @@ public final class SessionNamingScenarioTest {
                 .equals("本会话命名为：2026-10-31-09:05-课堂"), "suffix appended");
     }
 
+    private static void newUiWithoutTabsAndRowsUsesGreetingAndControls() {
+        Gate newUiNewChat = new Gate();
+        // rows=0, tabs=false, but newChatGreeting + contentDescription placeholder give chatPageMarker=true
+        check(newUiNewChat.observe(0, true, true, false, false, true)
+                        == SessionNamingPolicy.Action.NAME_NOW,
+                "new pill UI blank chat with greeting must be named once");
+        check(newUiNewChat.observe(0, true, true, false, false, true)
+                        == SessionNamingPolicy.Action.CONTINUE,
+                "already-invoked new pill UI continues to recording");
+
+        Gate newUiExistingChat = new Gate();
+        // Existing response controls (existingEvidence=true) override stale newPlaceholder=true
+        check(newUiExistingChat.observe(0, true, true, true, false, true)
+                        == SessionNamingPolicy.Action.CONTINUE,
+                "existing response controls prevent renaming even if new placeholder is present");
+        check(newUiExistingChat.names == 0, "existing new-UI chat must never be renamed");
+    }
+
     public static void main(String[] args) {
         freshChatIsNamedBeforeRecording();
         existingChatAndRecoveryDoNotGetRenamed();
         emptyAndNavigatingTreesWait();
         navigationResolvesPerObservedChat();
+        newUiWithoutTabsAndRowsUsesGreetingAndControls();
         generatedTextMatchesContract();
         System.out.println("SessionNamingScenario: fresh/resume/unknown/navigation/recovery passed");
     }

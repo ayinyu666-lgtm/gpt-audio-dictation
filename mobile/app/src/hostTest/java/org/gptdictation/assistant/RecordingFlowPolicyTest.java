@@ -12,6 +12,23 @@ public final class RecordingFlowPolicyTest {
         check(!RecordingFlowPolicy.visualPauseFeasible(15000, 1000, 9000), "long pause needs a longer cap");
         check(!RecordingFlowPolicy.visualPauseFeasible(60000, 0, 2400), "missing cadence is not feasible");
         check(!RecordingFlowPolicy.visualPauseFeasible(0, 1000, 2400), "missing maximum is not feasible");
+        check(RecordingFlowPolicy.postNamingSettleComplete(1000, 0), "no pending naming settle passes immediately");
+        check(!RecordingFlowPolicy.postNamingSettleComplete(1500, 1000), "500ms after naming still settles");
+        check(RecordingFlowPolicy.postNamingSettleComplete(2200, 1000), "1200ms after naming completes settle");
+        check(!RecordingFlowPolicy.shouldRetryChatGptRecordStart(3000, 1000, 0, true, false, false, false),
+                "retry waits full 2500ms after previous tap");
+        check(RecordingFlowPolicy.shouldRetryChatGptRecordStart(3500, 1000, 0, true, false, false, false),
+                "idle ChatGPT screen after 2500ms allows retry");
+        check(!RecordingFlowPolicy.shouldRetryChatGptRecordStart(3500, 1000, 3, true, false, false, false),
+                "retry budget exhausted after 3 tries");
+        check(!RecordingFlowPolicy.shouldRetryChatGptRecordStart(3500, 1000, 0, true, true, false, false),
+                "recording controls present blocks retry");
+        check(!RecordingFlowPolicy.shouldRetryChatGptRecordStart(3500, 1000, 0, true, false, true, false),
+                "send button visible blocks retry");
+        check(!RecordingFlowPolicy.shouldRetryChatGptRecordStart(3500, 1000, 0, true, false, false, true),
+                "draft text blocks retry");
+        check(!RecordingFlowPolicy.shouldRetryChatGptRecordStart(3500, 1000, 0, false, false, false, false),
+                "missing voice button blocks retry");
         System.out.println("RecordingFlowPolicy: button readiness and pause feasibility passed");
     }
 }

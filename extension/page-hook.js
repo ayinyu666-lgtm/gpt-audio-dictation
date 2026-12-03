@@ -63,6 +63,9 @@
    * 给到 8 秒是为了覆盖慢网络，正常 3.5 秒就命中退出。
    */
   const SEND_CLEAR_WAIT_MS = 8000;
+  // 新会话发出第一句话或提示词后，服务器分配 /c/<id> 或 /g/.../c/<id> 在慢网速下可能超过 8 秒
+  const FIRST_SUBMISSION_ROUTE_WAIT_MS = 30000;
+  const TAB_SESSION_ID = 't-' + Math.random().toString(36).slice(2) + '-' + Date.now().toString(36);
 
   /*
    * 上下文已满的判据：中英双语都要覆盖，用户界面可能切换语言。
@@ -192,15 +195,24 @@
       return String(value || location.href);
     }
   };
+  function routeScopePrefix(pathname) {
+    const m = /^(\/g\/[^/?#]+)/.exec(String(pathname || ''));
+    return m ? m[1] : '';
+  }
+
+  function isProvisionalConversationPath(pathname) {
+    return /^(?:\/g\/[^/?#]+)?\/c\/local-[^/?#]+$/i.test(String(pathname || ''));
+  }
+
   /**
-   * 取 URL 里的会话 id（/c/<id>）。取不到返回空串。
+   * 取 URL 里的会话 id（/c/<id> 或 /g/<slug>/c/<id>）。取不到返回空串。
    * 换会话的判断必须靠它：只看 href 全串的话，同一会话里改了个 query 也会被当成换会话。
    */
   function conversationIdFromHref(href) {
     if (gemini) return gemini.conversationIdFromHref(href);
     try {
       const u = new URL(String(href || ''), location.href);
-      const m = /^\/c\/([^/?#]+)/.exec(u.pathname);
+      const m = /^(?:\/g\/[^/?#]+)?\/c\/([^/?#]+)/.exec(u.pathname);
       return m ? m[1] : '';
     } catch {
       return '';
@@ -209,14 +221,20 @@
 
   function isNewChatUrl(href) {
     if (gemini) return gemini.isRootUrl(href);
-    try { return new URL(href, location.href).pathname === '/'; } catch { return false; }
+    try {
+      const p = new URL(href, location.href).pathname;
+      return p === '/' || /^\/g\/[^/?#]+(?:\/project)?\/?$/.test(p);
+    } catch { return false; }
   }
 
   function rootToConversationRoute(fromRoute, toRoute) {
     try {
       const from = new URL(fromRoute);
       const to = new URL(toRoute);
-      return from.origin === to.origin && isNewChatUrl(from.href) && !!conversationIdFromHref(to.href);
+      return from.origin === to.origin &&
+        isNewChatUrl(from.href) &&
+        !!conversationIdFromHref(to.href) &&
+        routeScopePrefix(from.pathname) === routeScopePrefix(to.pathname);
     } catch {
       return false;
     }
@@ -244,6 +262,7 @@
         at: job.at,
         url: job.url,
         routeKey: job.routeKey || queueRouteKey(job.url),
+        tabSessionId: job.tabSessionId || '',
         queuedAt: job.queuedAt,
         sessionStart: job.sessionStart,
         durationSec: job.durationSec,
@@ -311,6 +330,7 @@
         .map((job) => ({
           ...job,
           routeKey: job.routeKey || queueRouteKey(job.url),
+          tabSessionId: String(job.tabSessionId || ''),
           queuedAt: Number(job.queuedAt) || now(),
           submittedAt: Number(job.submittedAt) || 0,
           course: String(job.course || ''),
@@ -400,7 +420,7 @@
         api.start(d.payload && d.payload.reason);
         break;
       case 'stop':
-        api.stop();
+        api.stop(d.payload && d.payload.reason);
         break;
       case 'releaseSharedAudio':
         if (!S.running) sharedAudio?.release();
@@ -706,32 +726,69 @@
     stopDictate: ['停止听写', 'Stop dictation'],
     /* 新版点了「发送」之后的中间态：正在把转写文字收尾，这时候必须等，不能判定。 */
     finishingDictate: ['正在完成听写', 'Finishing dictation'],
-    send: ['发送', 'Send', 'Senden']
+    send: ['发送', '发送提示词', '发送消息', 'Send', 'Send prompt', 'Send message', 'Senden']
   };
 
+  function isElementInteractable(node) {
+    if (!node) return false;
+    if (typeof node.getClientRects === 'function' && node.getClientRects().length === 0) return false;
+    if (typeof node.closest === 'function' && node.closest('[hidden], [aria-hidden="true"], [inert]')) return false;
+    if (typeof node.getBoundingClientRect === 'function') {
+      const rect = node.getBoundingClientRect();
+      if (rect && (rect.width <= 0 || rect.height <= 0)) return false;
+    }
+    if (typeof window.getComputedStyle === 'function') {
+      try {
+        const cs = window.getComputedStyle(node);
+        if (cs && (
+          cs.display === 'none' ||
+          cs.visibility === 'hidden' ||
+          cs.visibility === 'collapse' ||
+          cs.opacity === '0' ||
+          cs.pointerEvents === 'none'
+        )) {
+          return false;
+        }
+      } catch { /* 忽略测试替身 */ }
+    }
+    return true;
+  }
+
   function visibleMatch(selector, root = document) {
+    if (!root || typeof root.querySelector !== 'function') return null;
     const first = root.querySelector(selector);
     if (!first) return null;
-    const visible = (node) => typeof node.getClientRects !== 'function' || node.getClientRects().length > 0;
-    return visible(first) ? first : Array.from(root.querySelectorAll(selector)).find(visible) || null;
+    if (isElementInteractable(first)) return first;
+    if (typeof root.querySelectorAll !== 'function') return null;
+    return Array.from(root.querySelectorAll(selector)).find(isElementInteractable) || null;
   }
 
   function chatgptComposer() {
     return visibleMatch(COMPOSER_SELECTOR) || visibleMatch('[contenteditable="true"]');
   }
 
-  function buttonFor(labels) {
-    const list = Array.isArray(labels) ? labels : [labels];
+  function buttonInScope(list, scope) {
     for (const label of list) {
-      const exact = visibleMatch('button[aria-label="' + label + '"]');
+      const exact = visibleMatch('button[aria-label="' + label + '"]', scope);
       if (exact) return exact;
     }
-    // The send control has a stable test id across several ChatGPT layouts.
     if (list === BUTTON_LABELS.send) {
-      const byTestId = visibleMatch('[data-testid="send-button"]');
+      const byTestId = visibleMatch('[data-testid="send-button"]', scope);
       if (byTestId) return byTestId;
     }
     return null;
+  }
+
+  function buttonFor(labels) {
+    const list = Array.isArray(labels) ? labels : [labels];
+    const formScope = typeof chatgptComposer()?.closest === 'function'
+      ? chatgptComposer().closest('form')
+      : null;
+    if (formScope) {
+      const scoped = buttonInScope(list, formScope);
+      if (scoped) return scoped;
+    }
+    return buttonInScope(list, document);
   }
 
   const btn = (kind) => gemini ? gemini.button(kind) : buttonFor(BUTTON_LABELS[kind] || kind);
@@ -988,11 +1045,11 @@
        */
       if (isNewChatUrl(location.href)) queuePromptInjection('空白新会话');
     },
-    stop() {
+    stop(reason) {
       syncRecordingRoute();
       pageStartupAllowed = false;
       if (S.running && readUi().recording) click('cancelDictate') || click('stopDictate');
-      stopRecording();
+      stopRecording(reason || '已停止');
     },
     pushStatus() { postStatus(); },
     snapshot() { return buildStatus(); }
@@ -1001,7 +1058,7 @@
 
   let tickCount = 0;
 
-  async function tick() {
+  async function tick(myTick = activeTickToken) {
     tickCount += 1;
     lastProgress = now();      // 心跳：看门狗靠这个判断主循环是不是真的卡住了
     try {
@@ -1027,13 +1084,13 @@
           setState('idle');
           return;
         case 'idle':
-          await tryStart(ui);
+          await tryStart(ui, myTick);
           return;
         case 'recording':
-          await recordingTick(ui);
+          await recordingTick(ui, myTick);
           return;
         case 'finalizing':
-          await finalizingTick(ui);
+          await finalizingTick(ui, myTick);
           return;
         default:
           setState('idle');
@@ -1041,10 +1098,12 @@
     } catch (e) {
       S.error = String(e && e.message ? e.message : e);
       log('error', '循环出错：' + S.error);
+    } finally {
+      lastProgress = now();
     }
   }
 
-  async function tryStart(ui) {
+  async function tryStart(ui, myTick = activeTickToken) {
     if (expectedNewChat && now() - S.jumpedAt < JUMP_COOLDOWN_MS) return;
     // 页面显示「正在启动」时可能仍在等设备或权限。启动完成后再采样，避免误取消。
     if (!ui.transcribing && (ui.dictationStarting || routeMic.pending)) return;
@@ -1088,6 +1147,8 @@
     for (let i = 0; i < 8 && !after.transcribing; i += 1) {
       if (after.recording && !after.dictationStarting && !routeMic.pending) break;
       await sleep(250);
+      lastProgress = now();
+      if (myTick !== activeTickToken) return;
       syncRecordingRoute();
       if (run !== activeRun) return;
       after = readUi();
@@ -1119,7 +1180,7 @@
     setState('recording', '第 ' + S.segmentIndex + ' 段');
   }
 
-  async function recordingTick(ui) {
+  async function recordingTick(ui, myTick = activeTickToken) {
     const seg = S.segment;
     if (!seg) { setState('idle'); return; }
 
@@ -1137,6 +1198,8 @@
       log('warn', '读不到麦克风电平（探针挂晚了），重开这一段');
       click('cancelDictate');
       await sleep(700);
+      lastProgress = now();
+      if (myTick !== activeTickToken) return;
       syncRecordingRoute();
       if (S.segment !== seg) return;
       S.segment = null;
@@ -1156,6 +1219,8 @@
         log('warn', '麦克风那一路连续 8 秒全是绝对零（挂到了已结束的流），重开这一段');
         click('cancelDictate');
         await sleep(700);
+        lastProgress = now();
+        if (myTick !== activeTickToken) return;
         syncRecordingRoute();
         if (S.segment !== seg) return;
         S.analyser = null;
@@ -1246,7 +1311,7 @@
     }
   }
 
-  async function finalizingTick(ui) {
+  async function finalizingTick(ui, myTick = activeTickToken) {
     const p = S.pending;
     if (!p) { setState('idle'); return; }
 
@@ -1289,9 +1354,10 @@
         let cleared = !readUi().composerText;
         while (!cleared && now() < deadline) {
           await sleep(200);
+          lastProgress = now();
+          if (myTick !== activeTickToken) return;
           syncRecordingRoute();
           if (S.pending !== p) return;
-          lastProgress = now();
           cleared = !readUi().composerText;
         }
         if (fallbackDispatched && cleared) {
@@ -1315,6 +1381,7 @@
     S.pending = null;
     setState('idle');
     await sleep(clamp(Number(S.settings.settleAfterSendMs) || 400, 0, 5000));
+    lastProgress = now();
   }
 
   /*
@@ -1524,6 +1591,7 @@
       at: seg.startTs,
       url: location.href,
       routeKey,
+      tabSessionId: TAB_SESSION_ID,
       queuedAt: now(),
       // 这节课的起始时刻：本地服务用它来定文件名，所以它中途重启也不会换文件
       sessionStart: S.sessionStart || seg.startTs,
@@ -1581,10 +1649,11 @@
     let candidates = S.saveQueue.filter((item) =>
       !item.blocked && (item.routeKey || queueRouteKey(item.url)) === currentRoute);
 
-    // 当前路由上没有待办时，看看能不能把老路由上的段落迁过来（同一会话换了 URL）
+    // 当前路由上没有待办时，仅在同一标签页内迁移老的空白会话段落（防止跨标签页抢占）
     if (!candidates.length) {
       const migratable = S.saveQueue.find((item) => {
         if (item.blocked) return false;
+        if (!item.tabSessionId || item.tabSessionId !== TAB_SESSION_ID) return false;
         const itemRoute = item.routeKey || queueRouteKey(item.url);
         return rootToConversationRoute(itemRoute, currentRoute) &&
           now() - (Number(item.queuedAt) || 0) <= SAVE_ROUTE_MIGRATION_MAX_AGE_MS;
@@ -1736,19 +1805,25 @@
    */
   let timer = null;
   let loopToken = 0;
+  let activeTickToken = 0;
+  let tickInFlight = false;
   let lastProgress = now();
 
   function loop() {
     const my = ++loopToken;
-    tick().finally(() => {
+    const myTick = ++activeTickToken;
+    tickInFlight = true;
+    tick(myTick).finally(() => {
+      if (myTick === activeTickToken) tickInFlight = false;
       if (my !== loopToken) return;              // 已有更新的循环接管，本链退出
       timer = setTimeout(loop, S.running ? 100 : 400);
     });
   }
 
   setInterval(() => {
-    if (S.running && now() - lastProgress > 5000) {
-      log('warn', '主循环 5 秒没动静，自动重启');
+    const stagnantMs = now() - lastProgress;
+    if (S.running && ((!tickInFlight && stagnantMs > 5000) || stagnantMs > 15000)) {
+      log('warn', '主循环长时间未响应，自动重启');
       lastProgress = now();
       loop();
     }
@@ -2047,14 +2122,15 @@
     const path = location.pathname;
     if (path === recordingPath) return;
     const manualNavigation = navigationType === 'traverse' ||
-      (openChatIntent?.path === path && now() - openChatIntent.at <= SEND_CLEAR_WAIT_MS);
-    const firstSubmission = isNewChatUrl(recordingPath) && conversationIdFromHref(location.href) &&
-      rootSubmissionAt && now() - rootSubmissionAt <= SEND_CLEAR_WAIT_MS && !manualNavigation;
+      (openChatIntent?.path === path && now() - openChatIntent.at <= FIRST_SUBMISSION_ROUTE_WAIT_MS);
+    const sameScope = routeScopePrefix(recordingPath) === routeScopePrefix(path);
+    const firstSubmission = sameScope && isNewChatUrl(recordingPath) && conversationIdFromHref(location.href) &&
+      rootSubmissionAt && now() - rootSubmissionAt <= FIRST_SUBMISSION_ROUTE_WAIT_MS && !manualNavigation;
     // ChatGPT may briefly put its optimistic conversation ID in the URL before
     // replacing it with the server ID. Only a local ID created by our own send qualifies.
-    const provisionalResolved = !gemini && ownedProvisionalPath === recordingPath &&
-      (!navigationType || navigationType === 'replace') && !manualNavigation &&
-      /^\/c\/[a-f0-9-]{36}$/i.test(path);
+    const provisionalResolved = !gemini && sameScope && ownedProvisionalPath === recordingPath &&
+      navigationType !== 'traverse' && !manualNavigation &&
+      !!conversationIdFromHref(location.href) && !isProvisionalConversationPath(path);
     const continuedJump = S.running && expectedNewChat && isNewChatUrl(location.href) &&
       now() - S.jumpedAt < JUMP_COOLDOWN_MS && !manualNavigation;
     const oldPath = recordingPath;
@@ -2065,7 +2141,7 @@
     pageStartupAllowed = false;
     ownedProvisionalPath = '';
     if (firstSubmission) {
-      if (!gemini && /^\/c\/local-chatgpt(?:%3a|:)[a-f0-9-]+$/i.test(path)) ownedProvisionalPath = path;
+      if (!gemini && isProvisionalConversationPath(path)) ownedProvisionalPath = path;
       return;
     }
     if (provisionalResolved) {

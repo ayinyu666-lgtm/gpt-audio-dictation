@@ -1,9 +1,27 @@
 package org.gptdictation.assistant;
 
 final class RecordingFlowPolicy {
+    static final long CHATGPT_POST_NAMING_SETTLE_MS = 1200L;
+    static final long CHATGPT_WAIT_RECORD_RETRY_MS = 2500L;
+    static final int CHATGPT_WAIT_RECORD_MAX_RETRIES = 3;
+
     // This is checked before performing an action; a failed action must never be retried blindly.
     static boolean actionReady(boolean enabled, boolean visible, boolean hasBounds) {
         return enabled && visible && hasBounds;
+    }
+
+    /** After ChatGPT accepts a naming message, let the submit transition settle before clicking voice. */
+    static boolean postNamingSettleComplete(long nowMs, long namingSentAtMs) {
+        return namingSentAtMs <= 0 || nowMs - namingSentAtMs >= CHATGPT_POST_NAMING_SETTLE_MS;
+    }
+
+    /** Retry tapping ChatGPT's voice button only while the screen stays idle in WAIT_RECORD. */
+    static boolean shouldRetryChatGptRecordStart(long nowMs, long lastTapAtMs, int retriesUsed,
+                                                 boolean voiceVisible, boolean recording,
+                                                 boolean sendVisible, boolean draft) {
+        return voiceVisible && !recording && !sendVisible && !draft
+                && retriesUsed >= 0 && retriesUsed < CHATGPT_WAIT_RECORD_MAX_RETRIES
+                && lastTapAtMs > 0 && nowMs - lastTapAtMs >= CHATGPT_WAIT_RECORD_RETRY_MS;
     }
 
     /**

@@ -22,11 +22,18 @@ final class SendButtonGeometry {
         if (candidateR <= candidateL || candidateB <= candidateT) return false;
         int composerCenterY = (composerT + composerB) / 2;
         int candidateCenterY = (candidateT + candidateB) / 2;
+        int candidateWidth = candidateR - candidateL;
+        int candidateCenterX = (candidateL + candidateR) / 2;
         // Half a composer height keeps the send arrow (same row) in while rejecting
         // controls on the row above/below, which the earlier full-height tolerance let in.
         boolean sameRow = Math.abs(candidateCenterY - composerCenterY) < composerHeight / 2;
-        boolean toTheRight = candidateL >= composerR - composerHeight;
-        boolean plausibleSize = (candidateR - candidateL) <= composerHeight * 2
+        // Newer pill layouts embed the right-hand action button slightly further inside the
+        // full-width EditText bounds; allow it when centered in the right-hand slot.
+        boolean toTheRight = candidateL >= composerR - composerHeight
+                || (candidateCenterX >= composerR - composerHeight
+                    && candidateL >= composerR - Math.max(composerHeight, candidateWidth)
+                        - Math.max(16, composerHeight / 4));
+        boolean plausibleSize = candidateWidth <= composerHeight * 2
                 && (candidateB - candidateT) <= composerHeight * 2;
         return sameRow && toTheRight && plausibleSize;
     }

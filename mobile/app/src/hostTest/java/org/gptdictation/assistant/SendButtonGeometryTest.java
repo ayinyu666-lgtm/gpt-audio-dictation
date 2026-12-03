@@ -37,11 +37,24 @@ public final class SendButtonGeometryTest {
                 "one row below is rejected");
     }
 
+    private static void acceptsNewPillComposerSendSlot() {
+        // Measured from live 1.2026.321 screenshot / JSONL snapshot:
+        // EditText [203, 2101, 1062, 2245], right action slot [913, 2102, 1056, 2245].
+        int pL = 203, pT = 2101, pR = 1062, pB = 2245;
+        check(SendButtonGeometry.looksLikeSendButton(pL, pT, pR, pB, 913, 2102, 1056, 2245),
+                "right-hand pill slot overlapping by 5 px must be accepted as send button");
+        check(!SendButtonGeometry.looksLikeSendButton(pL, pT, pR, pB, 60, 2102, 203, 2245),
+                "left-hand '+' button must be rejected");
+        check(!SendButtonGeometry.looksLikeSendButton(pL, pT, pR, pB, 734, 2281, 1032, 2442),
+                "bottom navigation tab must be rejected");
+    }
+
     public static void main(String[] args) {
         acceptsTheArrowToTheRight();
         rejectsControlsElsewhere();
         rejectsDegenerateInputs();
         rowToleranceIsBounded();
+        acceptsNewPillComposerSendSlot();
         System.out.println("SendButtonGeometry: position-based send-button detection passed");
     }
 }

@@ -105,13 +105,73 @@ public final class ScanLabelsTest {
     private static void placeholdersAreRecognised() {
         check(ScanLabels.isBrandNewChatPlaceholder("询问 ChatGPT"), "brand-new placeholder must be recognised");
         check(ScanLabels.isBrandNewChatPlaceholder("Ask anything"), "brand-new placeholder must be recognised");
+        check(ScanLabels.isBrandNewChatPlaceholder("向 ChatGPT 提问"), "Chinese ask placeholder must be recognised");
+        check(ScanLabels.isBrandNewChatPlaceholder("Ask ChatGPT"), "English ask placeholder must be recognised");
+        check(ScanLabels.isBrandNewChatPlaceholder("ChatGPT fragen"), "German ask placeholder must be recognised");
         check(!ScanLabels.isBrandNewChatPlaceholder("回复 ChatGPT"), "ongoing placeholder is not brand-new");
         check(ScanLabels.isExistingChatPlaceholder("回复 ChatGPT"), "Chinese existing-chat placeholder must be recognised");
         check(ScanLabels.isExistingChatPlaceholder("Message ChatGPT"), "English existing-chat placeholder must be recognised");
+        check(ScanLabels.isExistingChatPlaceholder("向 ChatGPT 发消息"), "newer Chinese existing placeholder must be recognised");
+        check(ScanLabels.isExistingChatPlaceholder("Reply to ChatGPT"), "newer English existing placeholder must be recognised");
         check(!ScanLabels.isExistingChatPlaceholder("询问 ChatGPT"), "new-chat placeholder is not existing-chat evidence");
         check(ScanLabels.isComposerPlaceholder("回复 ChatGPT"), "ongoing placeholder must be recognised");
         check(ScanLabels.isComposerPlaceholder("Ask anything"), "composer placeholder must be recognised");
         check(!ScanLabels.isComposerPlaceholder("你好"), "real text is not a placeholder");
+    }
+
+    /** New-UI contentDescription placeholders, greeting, and existing-chat action controls. */
+    private static void newerUiLabelsAreRecognised() {
+        check(ScanLabels.isInterestingLabel("询问 ChatGPT"), "contentDescription placeholder must pass fast filter");
+        check(ScanLabels.isInterestingLabel("回复 ChatGPT"), "existing placeholder description must pass fast filter");
+        check(ScanLabels.isInterestingLabel("复制"), "response Copy control must pass fast filter");
+        check(ScanLabels.isInterestingLabel("我能为你提供什么帮助?"), "greeting description must pass fast filter");
+        check(ScanLabels.isExistingChatControlLabel("复制"), "复制 is existing chat control");
+        check(ScanLabels.isExistingChatControlLabel("赞"), "赞 is existing chat control");
+        check(ScanLabels.isExistingChatControlLabel("踩"), "踩 is existing chat control");
+        check(ScanLabels.isExistingChatControlLabel("朗读"), "朗读 is existing chat control");
+        check(ScanLabels.isExistingChatControlLabel("Copy"), "Copy is existing chat control");
+        check(ScanLabels.isExistingChatHeaderLabel("更多选项"), "更多选项 is existing chat header option");
+        check(ScanLabels.isExistingChatHeaderLabel("More options"), "More options is existing chat header option");
+        check(ScanLabels.isInterestingLabel("更多选项"), "header options label must pass fast filter");
+        check(ScanLabels.isNewChatGreeting("我能为你提供什么帮助?"), "Chinese greeting recognised");
+        check(ScanLabels.isNewChatGreeting("又见面了，今天想聊什么？"), "returning empty-chat greeting recognised");
+        check(ScanLabels.isNewChatGreeting("今天想聊些什么?"), "rotating Chinese prompt recognised");
+        check(ScanLabels.isNewChatGreeting("Good to see you"), "English returning greeting recognised");
+        check(ScanLabels.isNewChatGreeting("How can I help?"), "English greeting recognised");
+        check(!ScanLabels.isNewChatGreeting("这是一段很长很长的课堂聊天讨论，里面碰巧提到我能为你提供什么帮助但是长度超过限制或者不是真正问候语的场景测试文本，确保不会误匹配消息正文。"),
+                "overlong body text must not match greeting");
+
+        // Header geometry verified on real 1122x2442 ChatGPT UI:
+        // existing chat has two adjacent top-right controls, new chat has left menu + one right icon,
+        // and slide-in transition frames with shifted menu or off-screen buttons must remain UNKNOWN.
+        check(ScanLabels.isTopLeftHeaderButton(36, 130, 179, 273, 1122, 2442),
+                "settled top-left menu button matches");
+        check(!ScanLabels.isTopLeftHeaderButton(860, 229, 990, 359, 1122, 2442),
+                "mid-transition shifted menu button must not match top-left");
+        check(ScanLabels.isOffScreenHeaderButton(1685, 229, 1815, 359, 1122, 2442),
+                "off-screen right slide-in header button is detected");
+        check(!ScanLabels.isOffScreenHeaderButton(943, 130, 1086, 273, 1122, 2442),
+                "settled top-right header button is on-screen");
+        check(ScanLabels.isTopRightHeaderButton(806, 130, 943, 273, 1122, 2442),
+                "existing chat top-right left pill button matches");
+        check(ScanLabels.isTopRightHeaderButton(943, 130, 1086, 273, 1122, 2442),
+                "existing chat top-right right pill button matches");
+        check(!ScanLabels.isTopRightHeaderButton(1794, 219, 1925, 351, 1122, 2442),
+                "off-screen transition frame must be rejected");
+        check(!ScanLabels.isTopRightHeaderButton(500, 130, 660, 273, 1122, 2442),
+                "centered tab control must not count as top-right pill");
+        check(!ScanLabels.hasPairedTopRightHeaderButtons(
+                new int[]{943}, new int[]{130}, new int[]{1086}, new int[]{273}, 1),
+                "single top-right button on brand-new chat must not trigger paired pill");
+        check(ScanLabels.hasPairedTopRightHeaderButtons(
+                new int[]{806, 943}, new int[]{130, 130}, new int[]{943, 1086}, new int[]{273, 273}, 2),
+                "paired top-right pill buttons on existing chat must match");
+        check(ScanLabels.isSettledNewChatHeader(true, 1, false, false),
+                "settled left menu + single top-right icon identifies new chat");
+        check(!ScanLabels.isSettledNewChatHeader(false, 1, false, true),
+                "mid-transition slide-in header must stay UNKNOWN");
+        check(!ScanLabels.isSettledNewChatHeader(true, 2, true, false),
+                "settled paired top-right pill must not trigger new-chat header");
     }
 
     /** The recording anchors the localized scan will use must be exact. */
@@ -166,6 +226,7 @@ public final class ScanLabelsTest {
         unrelatedDescriptionsSkipText();
         nonTextClassesSkipReading();
         placeholdersAreRecognised();
+        newerUiLabelsAreRecognised();
         recordingAnchorsAreExact();
         recordingSubtreeRules();
         System.out.println("ScanLabels: tabs and suggestion rows recognised from text-only nodes; localized-scan safety rules enforced");

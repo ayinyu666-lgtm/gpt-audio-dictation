@@ -20,10 +20,116 @@ final class ScanLabels {
      * Exists so the scan can reject the ~200 unlabelled nodes after a single cheap read
      * instead of calling bounds/visibility/text on each of them.
      */
-    static boolean isInterestingLabel(String label) {
+    static boolean isVoiceInputLabel(String label) {
+        return "语音输入".equals(label) || "Voice input".equals(label);
+    }
+
+    static boolean isSendRecordingLabel(String label) {
+        return "点击发送录音".equals(label) || "Send recording".equals(label)
+                || "Tap to send recording".equals(label);
+    }
+
+    static boolean isCancelRecordingLabel(String label) {
+        return "取消录制".equals(label) || "Cancel recording".equals(label);
+    }
+
+    static boolean isStopRecordingLabel(String label) {
+        return "停止录制".equals(label) || "Stop recording".equals(label);
+    }
+
+    static boolean isExistingChatHeaderLabel(String label) {
         if (label == null || label.isEmpty()) return false;
         switch (label) {
-            case "语音输入": case "点击发送录音": case "取消录制": case "停止录制":
+            case "更多选项": case "More options":
+            case "对话选项": case "Conversation options": case "Chat options":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    static boolean isExistingChatControlLabel(String label) {
+        if (label == null || label.isEmpty()) return false;
+        if (isExistingChatHeaderLabel(label)) return true;
+        switch (label) {
+            case "复制": case "赞": case "踩": case "朗读": case "重新生成":
+            case "Copy": case "Good response": case "Bad response":
+            case "Read aloud": case "Regenerate":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    static boolean isNewChatGreeting(String text) {
+        if (text == null) return false;
+        String t = text.trim();
+        if (t.isEmpty() || t.length() > 48) return false;
+        return t.contains("我能为你提供什么帮助")
+                || t.contains("有什么可以帮忙")
+                || t.contains("又见面了")
+                || t.contains("今天想聊")
+                || t.contains("What can I help with")
+                || t.contains("How can I help")
+                || t.contains("Where should we begin")
+                || t.contains("Good to see you")
+                || t.contains("Welcome back")
+                || t.contains("What's on your mind")
+                || t.contains("Ready when you are")
+                || t.contains("What's on the agenda")
+                || t.contains("Wobei kann ich helfen");
+    }
+
+    static boolean isTopLeftHeaderButton(int left, int top, int right, int bottom, int screenW, int screenH) {
+        if (screenW <= 0 || screenH <= 0 || right <= left || bottom <= top) return false;
+        int w = right - left;
+        int h = bottom - top;
+        return top >= 0 && bottom <= screenH / 5
+                && left >= 0 && right <= screenW / 4
+                && w <= screenW / 4 && h <= screenW / 4;
+    }
+
+    static boolean isOffScreenHeaderButton(int left, int top, int right, int bottom, int screenW, int screenH) {
+        if (screenW <= 0 || screenH <= 0 || right <= left || bottom <= top) return false;
+        return top >= 0 && bottom <= screenH / 5 && (left < 0 || right > screenW);
+    }
+
+    static boolean isSettledNewChatHeader(boolean hasTopLeftButton, int topRightCount,
+                                          boolean hasPairedTopRight, boolean hasOffScreenHeader) {
+        return hasTopLeftButton && topRightCount >= 1 && !hasPairedTopRight && !hasOffScreenHeader;
+    }
+
+    static boolean isTopRightHeaderButton(int left, int top, int right, int bottom, int screenW, int screenH) {
+        if (screenW <= 0 || screenH <= 0 || right <= left || bottom <= top) return false;
+        int w = right - left;
+        int h = bottom - top;
+        return top >= 0 && bottom <= screenH / 5
+                && left >= (screenW * 65) / 100 && right <= screenW
+                && w <= screenW / 4 && h <= screenW / 4;
+    }
+
+    static boolean hasPairedTopRightHeaderButtons(int[] lefts, int[] tops, int[] rights, int[] bottoms, int count) {
+        if (lefts == null || tops == null || rights == null || bottoms == null || count < 2) return false;
+        int limit = Math.min(count, Math.min(lefts.length, Math.min(tops.length, Math.min(rights.length, bottoms.length))));
+        for (int i = 0; i < limit; i++) {
+            int centerI = (lefts[i] + rights[i]) / 2;
+            for (int j = i + 1; j < limit; j++) {
+                int centerJ = (lefts[j] + rights[j]) / 2;
+                if (Math.abs(tops[i] - tops[j]) <= 40 && Math.abs(centerI - centerJ) >= 40) return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean isInterestingLabel(String label) {
+        if (label == null || label.isEmpty()) return false;
+        if (isVoiceInputLabel(label) || isSendRecordingLabel(label)
+                || isCancelRecordingLabel(label) || isStopRecordingLabel(label)
+                || isComposerPlaceholder(label) || isExistingChatControlLabel(label)
+                || isNewChatGreeting(label)) {
+            return true;
+        }
+        switch (label) {
             case "聊天": case "工作":
             case "撰写或编辑": case "创建图像或贴纸":
             case "Write or edit": case "Create image or sticker":
@@ -82,34 +188,33 @@ final class ScanLabels {
 
     /** Placeholders ChatGPT shows in an untouched composer. */
     static boolean isComposerPlaceholder(String text) {
-        if (text == null) return false;
-        String t = text.trim();
-        return t.startsWith("回复 ChatGPT") || t.startsWith("Message ChatGPT")
-                || t.startsWith("向 ChatGPT 提问") || t.startsWith("Ask ChatGPT")
-                || t.startsWith("询问 ChatGPT") || t.startsWith("Ask anything");
+        return isBrandNewChatPlaceholder(text) || isExistingChatPlaceholder(text);
     }
 
     /**
-     * Placeholder of a chat that has no messages yet. This build says 询问 ChatGPT here
-     * and 回复 ChatGPT once the conversation has content, so the wording separates a
-     * brand-new session from a continued one without reading any message text.
+     * Placeholder of a chat that has no messages yet. Newer ChatGPT builds place this wording
+     * either on the EditText hint/text or as a sibling node's contentDescription.
      */
     static boolean isBrandNewChatPlaceholder(String text) {
         if (text == null) return false;
         String t = text.trim();
-        return t.startsWith("询问 ChatGPT") || t.startsWith("Ask anything");
+        return t.startsWith("询问 ChatGPT") || t.startsWith("Ask anything")
+                || t.startsWith("向 ChatGPT 提问") || t.startsWith("Ask ChatGPT")
+                || t.startsWith("ChatGPT fragen");
     }
 
     /** Composer wording that positively identifies a conversation with prior content. */
     static boolean isExistingChatPlaceholder(String text) {
         if (text == null) return false;
         String t = text.trim();
-        return t.startsWith("回复 ChatGPT") || t.startsWith("Message ChatGPT");
+        return t.startsWith("回复 ChatGPT") || t.startsWith("Message ChatGPT")
+                || t.startsWith("向 ChatGPT 发消息") || t.startsWith("Reply to ChatGPT")
+                || t.startsWith("Nachricht an ChatGPT");
     }
 
     /** One of the two recording anchors. These exist exactly while ChatGPT is recording. */
     static boolean isRecordingAnchorLabel(String label) {
-        return "取消录制".equals(label) || "停止录制".equals(label);
+        return isCancelRecordingLabel(label) || isStopRecordingLabel(label);
     }
 
     /**

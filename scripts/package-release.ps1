@@ -54,6 +54,12 @@ foreach ($directory in @("extension", "scripts")) {
 $toolsStage = Join-Path $fullRoot "tools"
 New-Item -ItemType Directory -Path $toolsStage -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $root "tools\mobile-archive") -Destination (Join-Path $toolsStage "mobile-archive") -Recurse -Force
+foreach ($toolFile in @("launch.ps1", "launch-messages.txt")) {
+  $toolSource = Join-Path $root ("tools\" + $toolFile)
+  if (Test-Path -LiteralPath $toolSource) {
+    Copy-Item -LiteralPath $toolSource -Destination (Join-Path $toolsStage $toolFile) -Force
+  }
+}
 
 $publicDocs = Join-Path $fullRoot "docs"
 New-Item -ItemType Directory -Path $publicDocs -Force | Out-Null

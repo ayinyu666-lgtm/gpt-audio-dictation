@@ -1,18 +1,19 @@
 # Changelog
 
-## Unreleased — Android 0.9.11
+## 1.5.2 - 2026-12-03
 
-- Auto-submit settled Gemini voice drafts left in the composer (such as after native 8-second silence stop) and immediately resume recording.
-- Prefer direct `ACTION_CLICK` on clickable Compose parent wrappers inside Gemini controls and guard against stale touch classification, non-composer null children, and lingering `WAIT_RECORD`/`WAIT_SEND` stalls.
-
-## Unreleased — Android 0.9.10
-
-- Count only dispatched Gemini microphone actions toward the startup retry limit; unavailable controls no longer exhaust retries.
-- Recheck Gemini recording controls after brief interface transitions and resume the same segment if no send action occurred.
-- Adopt a recording the user manually starts while a Gemini draft is held, and clear recovery permission after an actual send or stop.
-- Refresh a contradictory Gemini accessibility tree before retrying the microphone, while retaining the original retry and overlap protections.
-- Capture privacy-filtered diagnostics from the selected provider's active window, including Gemini.
-- Keep the existing ChatGPT recording behavior, sending rules, timing limits, and overlapping-control click protections.
+- Fixed desktop extension session binding across tabs and slow conversation creation:
+  - Enforced a single active recorder tab via the background service worker, automatically stopping an earlier recording tab when another tab starts dictation.
+  - Extended the post-submit route allocation grace window to 30 seconds, supported Project / Custom-GPT routes (`/g/.../project` -> `/g/.../c/<id>`), and preserved dictation when provisional IDs promote via `pushState`.
+  - Restricted button matching to strictly interactable elements inside the active composer form first, widened Send button aria-label matching, eliminated overlapping watchdog loop re-entry during slow finalization, and scoped pending `/` archive jobs to their originating tab session.
+- Updated the Android assistant (`0.9.12`) for the redesigned ChatGPT mobile UI:
+  - Recognized new-chat greeting text, `contentDescription` composer placeholders on non-editable sibling nodes, and response action controls (`复制` / `赞` / `踩` / `朗读` / `Copy` etc.) when top chat tabs and suggestion rows are absent.
+  - Updated geometric send-button detection for pill-style full-width composer bars where the right action slot overlaps the `EditText` border slightly.
+  - Bounded on-device JSONL diagnostic log retention (`MAX_KEEP_FILES = 12`) to prevent unbounded disk growth.
+- Included the Android Gemini reliability improvements (`0.9.10` - `0.9.11`):
+  - Auto-submit settled Gemini voice drafts left in the composer (such as after native 8-second silence stop) and immediately resume recording.
+  - Prefer direct `ACTION_CLICK` on clickable Compose wrappers inside Gemini controls, refresh contradictory accessibility trees, count only dispatched microphone actions toward startup retries, and guard against stale touch classification and lingering transition stalls.
+- Included `tools/launch.ps1` and `tools/launch-messages.txt` in the Windows release package and updated launcher extension detection for both directory names.
 
 ## 1.5.1 - 2026-11-30
 

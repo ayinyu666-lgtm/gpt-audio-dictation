@@ -167,6 +167,12 @@ public final class DictationService extends AccessibilityService {
     private String pendingNamingText;
     /** Prevents the generic leftover-draft submitter from resending our initializer. */
     private String namingTextForRun;
+    /** Timestamp when ChatGPT session-naming click succeeded, used to let submit settle before voice tap. */
+    private long chatgptNamingSentAt;
+    /** Last time ChatGPT's voice button was tapped while entering WAIT_RECORD. */
+    private long chatgptWaitRecordLastTapAt;
+    /** Number of ChatGPT WAIT_RECORD retries already issued for the current segment start. */
+    private int chatgptWaitRecordRetries;
     /** True while ChatGPT is out of the foreground and actions are suspended. */
     private boolean suspended;
     /** Last tick that produced a readable ChatGPT root; drives the grace window. */
@@ -798,6 +804,7 @@ public final class DictationService extends AccessibilityService {
         tickWatchdog.reset(SystemClock.elapsedRealtime());
         duration = seconds; segment = 0; missingSince = 0; incompleteSince = -1; windowId = -1; suspended = false; manualTouchAt = 0;
         sessionNamingGate.reset(); namingInFlight = false; pendingNamingText = null; namingTextForRun = null;
+        chatgptNamingSentAt = 0; chatgptWaitRecordLastTapAt = 0; chatgptWaitRecordRetries = 0;
         namingWindowId = -1;
         geminiActivityWindowId = -1;
         otherGoogleActivityWindowId = -1;
@@ -868,6 +875,9 @@ public final class DictationService extends AccessibilityService {
     private void enterRecording(long now, boolean adopted) {
         state = State.RECORDING; recordUntil = now + duration * 1000L; segment++;
         manualTouchAt = 0;
+        chatgptNamingSentAt = 0;
+        chatgptWaitRecordLastTapAt = 0;
+        chatgptWaitRecordRetries = 0;
         geminiIdleMicSince = -1;
         lastGeminiDraftRefreshAt = -1;
         geminiWaitRecordRecoveries = 0;
@@ -1121,6 +1131,7 @@ public final class DictationService extends AccessibilityService {
         micProbe.stop();
         state = State.IDLE; generation++; suspended = false; manualTouchAt = 0; syntheticGestureAt = 0; namingInFlight = false;
         pendingNamingText = null; deferredNamingAttempt = 0;
+        chatgptNamingSentAt = 0; chatgptWaitRecordLastTapAt = 0; chatgptWaitRecordRetries = 0;
         softPaused = false; softPausedAt = 0;
         geminiRecordingStart.reset();
         geminiRecordingRecovery.reset();
@@ -1841,11 +1852,20 @@ public final class DictationService extends AccessibilityService {
             // Classify this screen before recording. Absence of new-chat labels is not
             // proof of an existing conversation: during rendering/navigation it is UNKNOWN,
             // and recording must wait until a fresh complete tree resolves it.
+            boolean chatPageMarker = s.chatTabs || s.newChatGreeting || s.newChatSingleHeader;
+            boolean existingEvidence = s.existingChatPlaceholder || s.existingChatControls
+                    || (s.existingChatHeaderPill && !s.chatTabs && !s.newChatGreeting
+                        && s.newChatSuggestionRows < SessionNamingPolicy.REQUIRED_SUGGESTION_ROWS);
             if (DEBUG_VISIBILITY) {
                 diagBuf.append("  naming rows=").append(s.newChatSuggestionRows)
                         .append(" placeholder=").append(s.newChatPlaceholder)
                         .append(" existingPlaceholder=").append(s.existingChatPlaceholder)
                         .append(" tabs=").append(s.chatTabs)
+                        .append(" greeting=").append(s.newChatGreeting)
+                        .append(" existingCtrl=").append(s.existingChatControls)
+                        .append(" headerPill=").append(s.existingChatHeaderPill)
+                        .append(" singleHdr=").append(s.newChatSingleHeader)
+                        .append(" composer=").append(s.hasEditableComposer)
                         .append(" voice=").append(s.voice != null)
                         .append(" rec=").append(s.recording)
                         .append(" namingInvoked=").append(sessionNamingGate.namingInvoked()).append("\n");
@@ -1853,8 +1873,8 @@ public final class DictationService extends AccessibilityService {
             }
             if (namingInFlight) return;
             SessionNamingPolicy.Action namingAction = sessionNamingGate.observe(
-                    s.newChatSuggestionRows, s.newChatPlaceholder, s.chatTabs,
-                    s.existingChatPlaceholder, !s.draft, s.voice != null && !s.recording,
+                    s.newChatSuggestionRows, s.newChatPlaceholder, chatPageMarker,
+                    existingEvidence, !s.draft, s.voice != null && !s.recording,
                     s.recording || s.send != null);
             if (namingAction == SessionNamingPolicy.Action.WAIT) return;
             if (namingAction == SessionNamingPolicy.Action.NAME_NOW) {
@@ -1903,6 +1923,19 @@ public final class DictationService extends AccessibilityService {
                     geminiRecordingStart.retryResult(now,
                             result == ActionResult.SUCCESS || result == ActionResult.UNCERTAIN);
                     traceGemini("microphone_retry result=" + result + " ghost=" + ghostDirect);
+                }
+            } else if (RecordingFlowPolicy.shouldRetryChatGptRecordStart(
+                    now, chatgptWaitRecordLastTapAt, chatgptWaitRecordRetries,
+                    s.voice != null, s.recording, s.send != null, s.draft)) {
+                ActionResult retryResult = clickFresh(true, root);
+                chatgptWaitRecordLastTapAt = now;
+                if (retryResult == ActionResult.SUCCESS || retryResult == ActionResult.UNCERTAIN) {
+                    chatgptWaitRecordRetries++;
+                }
+                if (DEBUG_VISIBILITY) {
+                    diagBuf.append("  chatgpt wait_record retry=#").append(chatgptWaitRecordRetries)
+                            .append(" result=").append(retryResult).append('\n');
+                    flushDiag();
                 }
             }
         } else if (state == State.RECORDING) {
@@ -2062,6 +2095,10 @@ public final class DictationService extends AccessibilityService {
                 return;
             }
             if (s.voice != null && !s.recording) {
+                if (gemini == null && !RecordingFlowPolicy.postNamingSettleComplete(now, chatgptNamingSentAt)) {
+                    return;
+                }
+                chatgptNamingSentAt = 0;
                 startRecording(now, root);
             } else if (now - waitingSince >= 5000) {
                 long left = deadline > 0 ? Math.max(0, (deadline - now + 999) / 1000) : 0;
@@ -2212,9 +2249,14 @@ public final class DictationService extends AccessibilityService {
             state = State.WAIT_SEND;
             waitingSince = SystemClock.elapsedRealtime();
             deadline = waitingSince + waitEntryTimeoutMs();
+            chatgptNamingSentAt = useGemini ? 0 : waitingSince;
             update(useGemini ? "已发起 Gemini 听写规则发送，等待录音入口"
                     : "已发起会话命名；等待录音入口后续录");
-            if (kick != null) { handler.removeCallbacks(kick); handler.post(kick); }
+            if (kick != null) {
+                handler.removeCallbacks(kick);
+                if (useGemini) handler.post(kick);
+                else handler.postDelayed(kick, RecordingFlowPolicy.CHATGPT_POST_NAMING_SETTLE_MS);
+            }
             return;
         }
         if (attempt >= NAMING_SEND_ATTEMPTS) {
@@ -2270,6 +2312,7 @@ public final class DictationService extends AccessibilityService {
         queue.add(root);
         int guard = 0;
         AccessibilityNodeInfo geometric = null;
+        int geometricRight = Integer.MIN_VALUE;
         while (!queue.isEmpty() && guard++ < 5000) {
             AccessibilityNodeInfo n = queue.removeFirst();
             if (n.isVisibleToUser() && n.isEnabled()) {
@@ -2280,13 +2323,16 @@ public final class DictationService extends AccessibilityService {
                     while (clickable != null && !clickable.isClickable()) clickable = clickable.getParent();
                     if (clickable != null && clickable.isEnabled()) return clickable;
                 }
-                if (composer != null && n.isClickable()) {
+                boolean skipGeometric = ScanLabels.isVoiceInputLabel(label)
+                        || "附件".equals(label) || "Attach".equals(label);
+                if (!skipGeometric && composer != null && n.isClickable()) {
                     Rect b = new Rect();
                     n.getBoundsInScreen(b);
-                    if (geometric == null && SendButtonGeometry.looksLikeSendButton(
+                    if (SendButtonGeometry.looksLikeSendButton(
                             composerBounds.left, composerBounds.top, composerBounds.right, composerBounds.bottom,
-                            b.left, b.top, b.right, b.bottom)) {
+                            b.left, b.top, b.right, b.bottom) && b.right > geometricRight) {
                         geometric = n;
+                        geometricRight = b.right;
                     }
                 }
             }
@@ -2314,6 +2360,9 @@ public final class DictationService extends AccessibilityService {
                 geminiRecordingStart.attempted(now);
                 traceGemini("microphone_start result=" + result);
                 update("正在确认 Gemini 已打开麦克风");
+            } else {
+                chatgptWaitRecordLastTapAt = now;
+                chatgptWaitRecordRetries = 0;
             }
         } else if (result == ActionResult.UNCERTAIN || result == ActionResult.ABORT) {
             // Keep trying. The caller stays in its waiting state, which has its own bound
@@ -2459,6 +2508,16 @@ public final class DictationService extends AccessibilityService {
         boolean existingChatPlaceholder;
         /** The 聊天 / 工作 tabs are both on screen: this is the chat page. */
         boolean chatTabs;
+        /** Composer editable field is visible on the current screen. */
+        boolean hasEditableComposer;
+        /** Newer empty-chat greeting text is visible above the composer. */
+        boolean newChatGreeting;
+        /** Response action controls (复制/赞/踩/朗读) prove prior messages exist. */
+        boolean existingChatControls;
+        /** Existing chats render two paired top-right header buttons (New chat + More options). */
+        boolean existingChatHeaderPill;
+        /** Settled new chats render top-left menu and a single top-right header icon (no paired pill). */
+        boolean newChatSingleHeader;
         /** Real duplicate controls: genuinely ambiguous, never safe to act on. */
         boolean ambiguous;
         /** Tree traversal was incomplete this tick; retry instead of stopping. */
@@ -2545,8 +2604,8 @@ public final class DictationService extends AccessibilityService {
             if (GPT.contentEquals(node.getPackageName())) {
                 CharSequence desc = node.getContentDescription();
                 String label = desc == null ? "" : desc.toString();
-                if ("取消录制".equals(label)) { cancel = node; cancelCount++; }
-                else if ("停止录制".equals(label)) { stop = node; stopCount++; }
+                if (ScanLabels.isCancelRecordingLabel(label)) { cancel = node; cancelCount++; }
+                else if (ScanLabels.isStopRecordingLabel(label)) { stop = node; stopCount++; }
             }
             for (int i = 0; i < node.getChildCount(); i++) {
                 AccessibilityNodeInfo child = node.getChild(i);
@@ -2587,9 +2646,9 @@ public final class DictationService extends AccessibilityService {
             if (GPT.contentEquals(node.getPackageName())) {
                 CharSequence desc = node.getContentDescription();
                 String label = desc == null ? "" : desc.toString();
-                if ("点击发送录音".equals(label)) { sendInside = true; send = node; }
-                if ("取消录制".equals(label)) { cancelInside++; cancel = node; }
-                if ("停止录制".equals(label)) { stopInside++; stop = node; }
+                if (ScanLabels.isSendRecordingLabel(label)) { sendInside = true; send = node; }
+                if (ScanLabels.isCancelRecordingLabel(label)) { cancelInside++; cancel = node; }
+                if (ScanLabels.isStopRecordingLabel(label)) { stopInside++; stop = node; }
                 if (node.isEditable()) editableInside = true;
             }
             for (int i = 0; i < node.getChildCount(); i++) {
@@ -2659,6 +2718,28 @@ public final class DictationService extends AccessibilityService {
     private Snapshot scan(AccessibilityNodeInfo root, boolean recordingArea) {
         Snapshot s = new Snapshot();
         s.recordingArea = recordingArea;
+        int screenW = 0, screenH = 0;
+        int[] hdrL = null, hdrT = null, hdrR = null, hdrB = null;
+        int hdrCount = 0;
+        boolean hasTopLeftHeader = false, hasOffScreenHeader = false;
+        if (!recordingArea) {
+            Point screen = new Point();
+            WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+            if (wm != null && wm.getDefaultDisplay() != null) wm.getDefaultDisplay().getRealSize(screen);
+            if (screen.x <= 0 || screen.y <= 0) {
+                Rect rootBounds = new Rect();
+                root.getBoundsInScreen(rootBounds);
+                screenW = rootBounds.width();
+                screenH = rootBounds.height();
+            } else {
+                screenW = screen.x;
+                screenH = screen.y;
+            }
+            hdrL = new int[6];
+            hdrT = new int[6];
+            hdrR = new int[6];
+            hdrB = new int[6];
+        }
         ArrayDeque<AccessibilityNodeInfo> queue = new ArrayDeque<>();
         queue.add(root);
         int count = 0, recordingCount = 0, chatTab = 0, workTab = 0;
@@ -2710,7 +2791,8 @@ public final class DictationService extends AccessibilityService {
                 boolean readText = ScanLabels.needsText(label, node.getClassName() == null ? "" : node.getClassName().toString());
                 CharSequence text = readText ? node.getText() : null;
                 String ownText = text == null ? "" : text.toString();
-                boolean needGeometry = interesting || editable || !ownText.isEmpty();
+                boolean clickableHeaderCandidate = !recordingArea && node.isClickable();
+                boolean needGeometry = interesting || editable || !ownText.isEmpty() || clickableHeaderCandidate;
                 Rect bounds = null;
                 boolean painted = false, visible = false;
                 if (needGeometry) {
@@ -2726,20 +2808,36 @@ public final class DictationService extends AccessibilityService {
                     continue;
                 }
                 if (visible || painted || (!interesting && editable)) {
-                    if ("语音输入".contentEquals(label)) {
+                    if (clickableHeaderCandidate && visible && bounds != null) {
+                        if (ScanLabels.isTopLeftHeaderButton(bounds.left, bounds.top, bounds.right, bounds.bottom, screenW, screenH)) {
+                            hasTopLeftHeader = true;
+                        }
+                        if (ScanLabels.isOffScreenHeaderButton(bounds.left, bounds.top, bounds.right, bounds.bottom, screenW, screenH)) {
+                            hasOffScreenHeader = true;
+                        }
+                        if (hdrCount < hdrL.length
+                                && ScanLabels.isTopRightHeaderButton(bounds.left, bounds.top, bounds.right, bounds.bottom, screenW, screenH)) {
+                            hdrL[hdrCount] = bounds.left;
+                            hdrT[hdrCount] = bounds.top;
+                            hdrR[hdrCount] = bounds.right;
+                            hdrB[hdrCount] = bounds.bottom;
+                            hdrCount++;
+                        }
+                    }
+                    if (ScanLabels.isVoiceInputLabel(label)) {
                         if (visible) { if (s.voice != null) s.ambiguous = true; else s.voice = node; }
                         else if (voiceAlt == null) voiceAlt = node;
                     }
-                    if ("点击发送录音".contentEquals(label)) {
+                    if (ScanLabels.isSendRecordingLabel(label)) {
                         if (visible) { if (s.send != null) s.ambiguous = true; else s.send = node; }
                         else if (sendAlt == null) sendAlt = node;
                     }
-                    if ("取消录制".contentEquals(label)) {
+                    if (ScanLabels.isCancelRecordingLabel(label)) {
                         s.recording = true;
                         if (visible) { s.cancel = node; if (++recordingCount > 1) s.ambiguous = true; }
                         else if (cancelAlt == null) cancelAlt = node;
                     }
-                    if ("停止录制".contentEquals(label)) {
+                    if (ScanLabels.isStopRecordingLabel(label)) {
                         if (visible) { if (s.stop != null) s.ambiguous = true; else s.stop = node; }
                         else if (stopAlt == null) stopAlt = node;
                     }
@@ -2751,26 +2849,34 @@ public final class DictationService extends AccessibilityService {
                         if ("聊天".contentEquals(label) || "聊天".contentEquals(ownText)) chatTab++;
                         if ("工作".contentEquals(label) || "工作".contentEquals(ownText)) workTab++;
                     }
+                    if (!recordingArea && editable) {
+                        s.hasEditableComposer = true;
+                    }
                     if (!recordingArea && editable && !node.isShowingHintText()
                             && text != null && text.toString().trim().length() > 0) {
                         s.draft = true;
                         s.draftText = text.toString();
                     }
-                    // The empty-chat placeholder appears either as hint text or as the
-                    // node text. Either way it means nothing has been typed yet.
+                    // The empty-chat placeholder appears either as hint text, node text, or (on newer
+                    // builds) as a sibling View's contentDescription next to an empty EditText.
                     if (!recordingArea) {
                         CharSequence hint = node.getHintText();
                         String hintText = hint == null ? "" : hint.toString();
-                        if (editable && (ScanLabels.isExistingChatPlaceholder(hintText)
-                                || ScanLabels.isExistingChatPlaceholder(ownText))) {
+                        if (ScanLabels.isExistingChatPlaceholder(label)
+                                || ScanLabels.isExistingChatPlaceholder(ownText)
+                                || (editable && ScanLabels.isExistingChatPlaceholder(hintText))) {
                             s.existingChatPlaceholder = true;
                         }
-                        // The new-chat prompt is drawn as its own label, NOT as the composer's
-                        // hint text. Looking only inside the editable node found nothing, so a
-                        // pristine chat was never named (measured: placeholder=false on a page
-                        // where the label was plainly there). Check every node.
-                        if (!s.newChatPlaceholder && isBrandNewChatPlaceholder(ownText)) {
+                        if (ScanLabels.isExistingChatControlLabel(label)) {
+                            s.existingChatControls = true;
+                        }
+                        if (!s.newChatPlaceholder
+                                && (ScanLabels.isBrandNewChatPlaceholder(label)
+                                    || ScanLabels.isBrandNewChatPlaceholder(ownText))) {
                             s.newChatPlaceholder = true;
+                        }
+                        if (ScanLabels.isNewChatGreeting(ownText) || ScanLabels.isNewChatGreeting(label)) {
+                            s.newChatGreeting = true;
                         }
                         if (editable && (isComposerPlaceholder(hintText) || isComposerPlaceholder(ownText))) {
                             s.emptyComposer = true;
@@ -2799,6 +2905,11 @@ public final class DictationService extends AccessibilityService {
         if (s.cancel == null) s.cancel = cancelAlt;
         if (s.stop == null) s.stop = stopAlt;
         s.chatTabs = chatTab > 0 && workTab > 0;
+        if (!recordingArea) {
+            s.existingChatHeaderPill = ScanLabels.hasPairedTopRightHeaderButtons(hdrL, hdrT, hdrR, hdrB, hdrCount);
+            s.newChatSingleHeader = ScanLabels.isSettledNewChatHeader(
+                    hasTopLeftHeader, hdrCount, s.existingChatHeaderPill, hasOffScreenHeader);
+        }
         return s;
     }
 
@@ -2820,9 +2931,7 @@ public final class DictationService extends AccessibilityService {
      * brand-new session from a continued one without reading any message text.
      */
     private static boolean isBrandNewChatPlaceholder(String text) {
-        if (text == null) return false;
-        String t = text.trim();
-        return t.startsWith("询问 ChatGPT") || t.startsWith("Ask anything");
+        return ScanLabels.isBrandNewChatPlaceholder(text);
     }
 
     private int[] cropFor(Snapshot s) {
