@@ -14,7 +14,7 @@
  */
 import http from 'node:http';
 import { readFileSync, writeFileSync, mkdirSync, appendFileSync, existsSync, readdirSync, statSync, accessSync, constants, renameSync, unlinkSync } from 'node:fs';
-import { closeSync, copyFileSync, linkSync, openSync, readSync, realpathSync } from 'node:fs';
+import { closeSync, copyFileSync, linkSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
@@ -25,7 +25,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH = path.join(HERE, 'config.json');
 const LOG_DIR = path.join(HERE, 'logs');
 const TELEMETRY_FILE = path.join(LOG_DIR, 'telemetry.jsonl');
-const SERVICE_VERSION = '1.4.0';
+const SERVICE_VERSION = '1.5.4';
 const STARTED_AT = new Date().toISOString();
 const SAVE_BODY_LIMIT = 4_000_000;
 const WEB_ORIGINS = new Set(['https://chatgpt.com', 'https://chat.openai.com']);
@@ -178,6 +178,13 @@ const archiveFolders = new Map();
 const archivePickerRequests = new Map();
 let archivePickerBusy = false;
 const ARCHIVE_BODY_LIMIT = 32 * 1024 * 1024;
+const ARCHIVE_REQUEST_TOO_LARGE = Symbol('archive request too large');
+const ARCHIVE_ATTACHMENT_PATH = '/archive/write-attachment';
+const ATTACHMENT_LIMIT = 32 * 1024 * 1024;
+const ATTACHMENT_BASE64_LIMIT = Math.ceil(ATTACHMENT_LIMIT / 3) * 4;
+const ATTACHMENT_BODY_LIMIT = ATTACHMENT_BASE64_LIMIT + 16 * 1024;
+const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const WINDOWS_DEVICE_NAME = /^(?:con|prn|aux|nul|clock\$|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:[ .]|$)/i;
 const ARCHIVE_HEADER_SIZE = 8192;
 const UNREADABLE_ARCHIVE_ERRORS = new Set(['EACCES', 'EPERM', 'EBUSY', 'ENOENT', 'EISDIR']);
 
@@ -279,15 +286,18 @@ function writeArchiveFile(folder, file) {
   }
 }
 
-async function readArchiveRequest(req) {
+async function readArchiveRequest(req, limit = ARCHIVE_BODY_LIMIT) {
   const chunks = [];
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size <= ARCHIVE_BODY_LIMIT) chunks.push(chunk);
+    if (size <= limit) chunks.push(chunk);
+    else chunks.length = 0;
   }
-  if (size > ARCHIVE_BODY_LIMIT) return null;
-  return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+  if (size > limit) return ARCHIVE_REQUEST_TOO_LARGE;
+  const text = Buffer.concat(chunks).toString('utf8');
+  chunks.length = 0;
+  return JSON.parse(text || '{}');
 }
 
 function legacyRootCandidates() {
@@ -468,6 +478,223 @@ function resolveCourseDirName(cfg, courseName) {
   return fallback;
 }
 
+function attachmentRequestError(message, code = 'invalid_attachment', status = 400) {
+  const error = new Error(message);
+  error.code = code;
+  error.status = status;
+  error.retryable = code === 'missing_root';
+  return error;
+}
+
+function attachmentTooLarge() {
+  return attachmentRequestError('单个附件超过 32 MiB，请将原件缩小后重试', 'attachment_too_large', 413);
+}
+
+function decodeAttachment(dataBase64, expectedSize) {
+  if (expectedSize !== undefined && (!Number.isSafeInteger(expectedSize) || expectedSize < 0)) {
+    throw attachmentRequestError('附件声明大小无效');
+  }
+  if (typeof dataBase64 !== 'string') throw attachmentRequestError('附件缺少 Base64 数据');
+  if (expectedSize > ATTACHMENT_LIMIT || dataBase64.length > ATTACHMENT_BASE64_LIMIT) throw attachmentTooLarge();
+
+  const length = dataBase64.length;
+  const padding = dataBase64.endsWith('==') ? 2 : dataBase64.endsWith('=') ? 1 : 0;
+  const alphabetEnd = length - padding;
+  const last = padding ? BASE64_ALPHABET.indexOf(dataBase64[alphabetEnd - 1]) : 0;
+  if (length % 4 !== 0 || /[^A-Za-z0-9+/]/.test(dataBase64.slice(0, alphabetEnd)) ||
+      (padding && (last < 0 || (last & (padding === 2 ? 15 : 3)) !== 0))) {
+    throw attachmentRequestError('附件 Base64 格式无效');
+  }
+  const size = length / 4 * 3 - padding;
+  if (size > ATTACHMENT_LIMIT) throw attachmentTooLarge();
+  if (expectedSize !== undefined && expectedSize !== size) {
+    throw attachmentRequestError('附件原件大小与声明不符', 'attachment_size_mismatch');
+  }
+  return Buffer.from(dataBase64, 'base64');
+}
+
+function checkedAttachmentSegment(value) {
+  if (typeof value !== 'string' || value.length > 512 || !value.isWellFormed() ||
+      /[\\/:\x00-\x1f\x7f\p{Bidi_Control}]/u.test(value) ||
+      !value.trim() || /^[. ]+$/.test(value.trim())) {
+    throw invalidPathError('附件名称或目录无效，请使用单层名称');
+  }
+  return value;
+}
+
+function attachmentFileName(value) {
+  const original = checkedAttachmentSegment(value);
+  let name = original.replace(/[*?"<>|]/g, '_').trim().replace(/[. ]+$/g, '');
+  if (WINDOWS_DEVICE_NAME.test(name)) name = '_' + name;
+  if (Buffer.byteLength(name) <= 240) return { name, original };
+  const ext = path.extname(name);
+  const suffix = Buffer.byteLength(ext) <= 32 ? ext : '';
+  let shortened = '';
+  for (const char of name.slice(0, name.length - suffix.length)) {
+    if (Buffer.byteLength(shortened + char + suffix) > 240) break;
+    shortened += char;
+  }
+  return { name: shortened.replace(/[. ]+$/g, '') + suffix, original };
+}
+
+function inspectArchivePath(file, directory) {
+  const info = lstatSync(file, { throwIfNoEntry: false });
+  if (!info) return null;
+  if (info.isSymbolicLink() || (directory ? !info.isDirectory() : !info.isFile())) {
+    throw invalidPathError('附件归档路径包含链接或与预期文件类型不符');
+  }
+  const actual = realpathSync(file);
+  const samePath = process.platform === 'win32' ? actual.toLowerCase() === file.toLowerCase() : actual === file;
+  if (!samePath) throw invalidPathError('附件归档路径包含链接');
+  return { info, actual };
+}
+
+function attachmentDirectory(parent, segment, create = true) {
+  const folder = path.join(parent, segment);
+  if (path.dirname(folder) !== parent || WINDOWS_DEVICE_NAME.test(segment)) {
+    throw invalidPathError('附件目录超出归档目录或名称无效');
+  }
+  if (!inspectArchivePath(folder, true)) {
+    if (!create) return null;
+    try { mkdirSync(folder); } catch (e) { if (e.code !== 'EEXIST') throw e; }
+    if (!inspectArchivePath(folder, true)) throw invalidPathError('附件目录不可用');
+  }
+  return folder;
+}
+
+function resolveAttachmentFolder(cfg, payload) {
+  if (Object.hasOwn(payload, 'token')) {
+    if (typeof payload.token !== 'string' || Object.hasOwn(payload, 'course') || Object.hasOwn(payload, 'subDir')) {
+      throw attachmentRequestError('请选择手选目录或课程归档目录');
+    }
+    const folder = archiveFolders.get(payload.token);
+    if (!folder || !inspectArchivePath(folder, true)) {
+      throw attachmentRequestError('目录授权已失效，请重新选择文件夹', 'archive_folder_expired', 409);
+    }
+    return { folder };
+  }
+
+  const course = checkedAttachmentSegment(payload.course).trim();
+  const { conversationId, messageId, sessionStart } = payload;
+  const validId = (id) => typeof id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(id);
+  if (!validId(conversationId) || (messageId !== undefined && !validId(messageId))) {
+    throw attachmentRequestError('按课程保存附件需要有效的会话 ID；消息 ID 可省略');
+  }
+  const timestamp = typeof sessionStart === 'string' || typeof sessionStart === 'number' ? sessionStart : NaN;
+  const start = sessionStart === undefined ? null : new Date(timestamp);
+  if (start && !Number.isFinite(start.getTime())) throw attachmentRequestError('会话开始时间无效');
+  if (!cfg.rootDir) throw attachmentRequestError('请先选择落盘根目录', 'missing_root', 409);
+  if (!isUsableRootDir(cfg.rootDir)) throw invalidPathError('请选择 Windows 本地绝对路径');
+
+  if (Object.hasOwn(cfg.courseDirs, course)) checkedAttachmentSegment(cfg.courseDirs[course]);
+  const courseDir = resolveCourseDirName(cfg, course);
+  const rawSub = Object.hasOwn(payload, 'subDir') ? payload.subDir : cfg.subDir;
+  const sub = rawSub === '' ? '' : sanitizeDirSegment(checkedAttachmentSegment(rawSub));
+  const root = path.resolve(expand(cfg.rootDir));
+  if (!inspectArchivePath(root, true)) throw attachmentRequestError('落盘根目录不存在，请重新选择', 'missing_root', 409);
+  accessSync(root, constants.W_OK);
+  const courseFolder = attachmentDirectory(root, courseDir);
+  const folder = sub ? attachmentDirectory(courseFolder, sub) : courseFolder;
+  return { folder, courseFolder, conversationId, messageId, start };
+}
+
+function findCourseMaterial({ folder, courseFolder }, original, data) {
+  if (Buffer.byteLength(original) > 240 || WINDOWS_DEVICE_NAME.test(original) ||
+      /[*?"<>|]|[. ]$|^附件-会话-.*\.md$/i.test(original)) return null;
+  const candidates = [[courseFolder, '课件'], [courseFolder]];
+  if (folder !== courseFolder) candidates.push([folder, '课件']);
+  for (const [parent, segment] of candidates) {
+    try {
+      const directory = segment ? attachmentDirectory(parent, segment, false) : parent;
+      if (!directory) continue;
+      const file = path.join(directory, original);
+      const existing = inspectArchivePath(file, false);
+      if (existing?.info.nlink === 1 && existing.info.size === data.length && readFileSync(file).equals(data)) {
+        return path.relative(folder, existing.actual).split(path.sep).join('/');
+      }
+    } catch (error) {
+      if (error.code !== 'invalid_path' && !UNREADABLE_ARCHIVE_ERRORS.has(error.code)) throw error;
+    }
+  }
+  return null;
+}
+
+function storeAttachment(folder, sha256, name, data) {
+  const attachmentDir = attachmentDirectory(folder, '附件');
+  const hashDir = attachmentDirectory(attachmentDir, sha256);
+  const file = path.join(hashDir, name);
+  const staging = path.join(hashDir, '.gad-attachment-' + randomUUID() + '.tmp');
+  let existing = inspectArchivePath(file, false);
+  if (!existing) {
+    const fd = openSync(staging, 'wx');
+    try {
+      try { writeFileSync(fd, data, { flush: true }); }
+      finally { closeSync(fd); }
+      // Publish the completed file without replacing a path claimed by another request.
+      try { linkSync(staging, file); }
+      catch (error) {
+        if (['ENOSYS', 'ENOTSUP', 'EOPNOTSUPP', 'EXDEV', 'EINVAL', 'EPERM'].includes(error.code)) {
+          throw attachmentRequestError('附件目录不支持原子的硬链接写入，请改用支持硬链接的本地目录（如 NTFS）', 'attachment_filesystem_unsupported', 409);
+        }
+        throw error;
+      }
+      return { relativePath: '附件/' + sha256 + '/' + name, duplicate: false };
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      existing = inspectArchivePath(file, false);
+    } finally {
+      try { unlinkSync(staging); } catch { /* 保留原始写入结果 */ }
+    }
+  }
+  if (!existing || existing.info.size !== data.length || !readFileSync(file).equals(data)) {
+    throw attachmentRequestError('同一附件路径已有不同内容，请检查该归档目录', 'attachment_conflict', 409);
+  }
+  return { relativePath: '附件/' + sha256 + '/' + path.basename(existing.actual), duplicate: true };
+}
+
+function attachmentMarkdownLink(relativePath) {
+  return relativePath.split('/').map((part) => encodeURIComponent(part)
+    .replace(/[!'()*]/g, (char) => '%' + char.charCodeAt(0).toString(16).toUpperCase())).join('/');
+}
+
+function updateAttachmentManifest(file, session, relativePath) {
+  const old = inspectArchivePath(file, false);
+  if (old && old.info.size > SAVE_BODY_LIMIT) throw attachmentRequestError('会话附件清单过大，请检查归档目录');
+  // Use a distinct identifier label so the Markdown archive scanner cannot mistake this for the transcript.
+  const marker = '# 会话附件\n\n- 会话标识：' + session.conversationId + '\n';
+  const header = marker + (session.start ? '- 开始时间：' + session.start.toISOString() + '\n' : '') + '\n';
+  const contents = old ? readFileSync(file, 'utf8') : header;
+  if (!contents.startsWith(marker)) {
+    throw attachmentRequestError('清单文件名已被其他内容占用，请检查该归档目录', 'attachment_manifest_conflict', 409);
+  }
+  const link = attachmentMarkdownLink(relativePath);
+  if (contents.split('\n').some((line) => line.startsWith('- [') && line.includes('](' + link + ')'))) return;
+  const name = relativePath.slice(relativePath.lastIndexOf('/') + 1)
+    .replace(/[&<>]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[char])
+    .replace(/[\x5c\[\]_\x60*]/g, '\\$&');
+  const entry = '- [' + name + '](' + link + ')' + (session.messageId ? '（消息 ' + session.messageId + '）' : '') + '\n';
+  replaceTranscript(file, contents + (contents.endsWith('\n') ? '' : '\n') + entry);
+}
+
+function writeArchiveAttachment(cfg, payload) {
+  const fields = ['token', 'course', 'subDir', 'name', 'dataBase64', 'expectedSize', 'conversationId', 'messageId', 'sessionStart'];
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload) || Object.keys(payload).some((key) => !fields.includes(key))) {
+    throw attachmentRequestError('附件请求字段无效');
+  }
+  const { name, original } = attachmentFileName(payload.name);
+  const data = decodeAttachment(payload.dataBase64, payload.expectedSize);
+  const session = resolveAttachmentFolder(cfg, payload);
+  const manifest = session.conversationId ? path.join(session.folder, '附件-会话-' + session.conversationId + '.md') : '';
+  if (manifest) inspectArchivePath(manifest, false);
+  const sha256 = createHash('sha256').update(data).digest('hex');
+  const courseMaterial = manifest ? findCourseMaterial(session, original, data) : null;
+  const saved = courseMaterial
+    ? { relativePath: courseMaterial, duplicate: true }
+    : storeAttachment(session.folder, sha256, name, data);
+  if (manifest) updateAttachmentManifest(manifest, session, saved.relativePath);
+  return { ok: true, ...saved, sha256, size: data.length };
+}
+
 /** 决定这次写到哪个文件，并确保目录存在。 */
 function resolveTarget(cfg, course, when, subDirValue) {
   const rawCourse = String(course || cfg.course || '未分类');
@@ -546,6 +773,7 @@ function renderEntry(payload, cfg) {
 }
 
 function allowsWriterOrigin(origin, pathname) {
+  if (pathname === ARCHIVE_ATTACHMENT_PATH) return !origin || EXTENSION_ORIGIN.test(origin);
   return !origin || WEB_ORIGINS.has(origin) || EXTENSION_ORIGIN.test(origin) ||
     (origin === GEMINI_ORIGIN && GEMINI_WRITER_PATHS.has(pathname));
 }
@@ -553,13 +781,15 @@ function allowsWriterOrigin(origin, pathname) {
 function json(res, code, obj) {
   const body = JSON.stringify(obj);
   const origin = res.req.headers.origin;
-  const cors = origin && allowsWriterOrigin(origin, new URL(res.req.url, 'http://127.0.0.1').pathname)
+  const pathname = new URL(res.req.url, 'http://127.0.0.1').pathname;
+  const cors = origin && allowsWriterOrigin(origin, pathname)
     ? { 'access-control-allow-origin': origin }
     : {};
   res.writeHead(code, {
     'content-type': 'application/json; charset=utf-8',
     ...cors,
-    'access-control-allow-headers': 'content-type',
+    'access-control-allow-headers': cors['access-control-allow-origin'] && pathname === ARCHIVE_ATTACHMENT_PATH
+      ? 'content-type, x-gad-archive' : 'content-type',
     'access-control-allow-methods': 'GET, POST, OPTIONS',
     'vary': 'Origin',
     'cache-control': 'no-store'
@@ -651,13 +881,27 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') return json(res, 204, {});
 
   try {
+    if (req.method === 'POST' && url.pathname === ARCHIVE_ATTACHMENT_PATH) {
+      if (req.headers['x-gad-archive'] !== '1') {
+        return json(res, 403, { ok: false, error: '请从转录扩展打开会话归档' });
+      }
+      let payload;
+      try { payload = await readArchiveRequest(req, ATTACHMENT_BODY_LIMIT); }
+      catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+        throw attachmentRequestError('附件请求的 JSON 无效');
+      }
+      if (payload === ARCHIVE_REQUEST_TOO_LARGE) throw attachmentTooLarge();
+      return json(res, 200, writeArchiveAttachment(config, payload));
+    }
+
     if (req.method === 'POST' && ['/archive/choose-folder', '/archive/read-folder', '/archive/write-file'].includes(url.pathname)) {
       // Ordinary web pages have no CORS permission to send this header.
       if (req.headers['x-gad-archive'] !== '1' || (origin && !EXTENSION_ORIGIN.test(origin))) {
         return json(res, 403, { ok: false, error: '请从转录扩展打开会话归档' });
       }
       const body = await readArchiveRequest(req);
-      if (!body) return json(res, 413, { ok: false, error: '单个会话文件超过 32 MB' });
+      if (!body || body === ARCHIVE_REQUEST_TOO_LARGE) return json(res, 413, { ok: false, error: '单个会话文件超过 32 MB' });
       if (url.pathname === '/archive/choose-folder') {
         const picked = startArchivePicker(body.ticket);
         return json(res, picked.ok || picked.canceled ? 200 : 409, picked);
@@ -882,11 +1126,11 @@ const server = http.createServer(async (req, res) => {
     if (res.destroyed) return;
     // 路径类错误是输入问题，明确按 400 拒绝，不告诉扩展"可以重试"
     const badPath = e && e.code === 'invalid_path';
-    return json(res, badPath ? 400 : 500, {
+    return json(res, badPath ? 400 : (e.status || 500), {
       ok: false,
       error: String(e.message || e),
       code: e.code || '',
-      retryable: badPath ? false : (url.pathname === '/save' || isRetryableFsError(e))
+      retryable: badPath ? false : (e.retryable ?? (url.pathname === '/save' || isRetryableFsError(e)))
     });
   }
 });

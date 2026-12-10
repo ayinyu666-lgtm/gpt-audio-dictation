@@ -2,7 +2,7 @@
 
 **支持 ChatGPT 和 Gemini 网页端与 Android 的连续听写助手，提供自动分段和本地转录归档。**
 
-v1.5.1 改进 Android 上 Gemini 的录音控件识别、续录和草稿保护。网页端与 Android 的 Gemini 新会话提示词也加入了短段落和少量加粗的翻译排版要求。详见 [v1.5.1 更新日志](CHANGELOG.md#151---2026-11-30)。
+v1.5.4 修复了 ChatGPT 网页在长会话中漏存转录的问题。保存的回答保留段落和列表，上传到会话的 PDF、表格和图片也可以保存到本地。[v1.5.4 更新日志](CHANGELOG.md#154---2026-12-10)
 
 [![checks](https://github.com/ayinyu666-lgtm/gpt-audio-dictation/actions/workflows/ci.yml/badge.svg)](https://github.com/ayinyu666-lgtm/gpt-audio-dictation/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -67,7 +67,7 @@ v1.5.1 改进 Android 上 Gemini 的录音控件识别、续录和草稿保护�
 
 ### Android 手机端
 
-1. 从 Release 下载 `gpt-audio-dictation-android-0.9.8.apk`。
+1. 从 Release 下载 `gpt-audio-dictation-android-0.9.12.apk`。
 2. 安装后在 Android 无障碍设置中启用“听写助手”，并允许通知。
 3. 保持手机解锁、亮屏，在听写助手里选择 ChatGPT 或 Gemini，再点对应的打开按钮。
 4. 先用可丢弃的短会话试录，确认控件和录音质量后再正式使用。
@@ -181,7 +181,7 @@ ChatGPT 免费版长对话容易触发上下文上限。扩展默认开启“上
 - 提示词是在**开录之前**发出去的：发完、并且 ChatGPT 开始回忆之后，才会点“听写”。新会话刚打开时停在空白页（地址还是 `/`），扩展也会先把提示词发掉再开录。
 - 注入的这条消息不会被当成转录段落落盘。
 - 切到新会话后，落盘会换一个新文件重新开始编号，不会接着写进旧文件。
-- 属于旧会话、已经匹配不上的段落会标成“待处理”，面板里可以一键清空。
+- 切换会话时，尚未保存的段落保留在原会话的队列里。回到原会话后，扩展会继续匹配已经发送的转录和回答。
 
 这两个开关都在面板的“提示词与自动化”区块里，不需要可以关掉。
 
@@ -232,6 +232,10 @@ ChatGPT 页面
 ## 会话归档
 
 在电脑浏览器登录同一个 ChatGPT 账号，并启动 `writer\start-writer.bat`。展开扩展面板的“会话归档”，选择日期后点“预览会话”。勾选所需会话，点击“选择保存文件夹”，确认位置后点“保存”。保存位置显示在面板里。完整操作见 [会话归档指南](docs/ARCHIVE-INSTALL-CARD.md)。
+
+ChatGPT 会话中上传的 PDF、表格和图片可以连同转录保存。开启本地归档并开始录音后，扩展会检查当前会话分支里的上传文件，包括开录前已上传的文件。手动归档时只处理你勾选的会话。在本地归档或附件清单中点击文件名即可打开原件。
+
+单个附件支持到 32 MiB。保存附件的目录需要支持硬链接，Windows 可使用 NTFS 磁盘。遇到过期或超限的文件时，归档会注明原因并继续保存正文。使用命令行补存附件可运行 `node tools/mobile-archive/local-export-with-attachments.mjs --help`。
 
 如果已有本地会话快照，也可以用命令行离线导入：
 
@@ -348,7 +352,7 @@ Copy-Item writer\config.example.json writer\config.json
 
 ## 版本
 
-当前版本：`1.5.1`
+网页扩展与 Windows writer 为 `1.5.4`，Android 助手为 `0.9.12`。
 
 变更记录见 [`CHANGELOG.md`](CHANGELOG.md)。
 

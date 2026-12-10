@@ -86,6 +86,40 @@ try {
   assert.ok(readFileSync(pointerResult.paths.markdown, 'utf8').includes('音频转写缺失'));
   assert.ok(readFileSync(pointerResult.paths.markdown, 'utf8').includes('audio_asset_1'));
 
+  const image = payload('image-1234567890');
+  const imagePart = { content_type: 'image_asset_pointer', asset_pointer: 'opaque-image-pointer', width: 640 };
+  image.mapping.n3.message.content.parts = [imagePart];
+  const imageResult = exportConversation({ payload: image, outputDir });
+  const imageMarkdown = readFileSync(imageResult.paths.markdown, 'utf8');
+  assert.equal(imageResult.counts.audioWithoutText, 0);
+  assert.equal(imageResult.counts.imageReferences, 1);
+  assert.deepEqual(imageResult.completeness.audioWithoutText, []);
+  assert.deepEqual(imageResult.completeness.imageReferenceMessageIds, ['m3']);
+  assert.match(imageMarkdown, /无文字音频：无/);
+  assert.match(imageMarkdown, /图片附件：1 条/);
+  assert.match(imageMarkdown, /opaque-image-pointer/);
+  assert.doesNotMatch(imageMarkdown, /音频转写缺失/);
+  assert.deepEqual(JSON.parse(readFileSync(imageResult.paths.snapshot, 'utf8')), image);
+  assert.deepEqual(exportConversation({ payload: image, outputDir }), imageResult);
+
+  const mixed = payload('mixed-1234567890');
+  mixed.mapping.n3.message.content.parts = [
+    imagePart,
+    { type: 'image_asset_pointer', asset_pointer: 'second-image' },
+    { content_type: 'audio', audio_url: 'transcribed-audio', parts: [{ text: '音频内的转写' }] },
+    { asset_pointer: 'legacy-audio' }
+  ];
+  const mixedResult = exportConversation({ payload: mixed, outputDir });
+  const mixedMarkdown = readFileSync(mixedResult.paths.markdown, 'utf8');
+  assert.equal(mixedResult.counts.audioWithoutText, 1);
+  assert.equal(mixedResult.counts.imageReferences, 2);
+  assert.deepEqual(mixedResult.completeness.audioWithoutText, ['m3']);
+  assert.deepEqual(mixedResult.completeness.imageReferenceMessageIds, ['m3']);
+  assert.match(mixedMarkdown, /音频内的转写/);
+  assert.match(mixedMarkdown, /音频信息：.*transcribed-audio.*"hasTranscript":true/);
+  assert.match(mixedMarkdown, /音频信息：.*legacy-audio.*"hasTranscript":false/);
+  assert.doesNotMatch(mixedMarkdown, /音频信息：.*(?:opaque-image-pointer|second-image)/);
+
   const noAssistant = payload('no-assistant-123');
   noAssistant.mapping = {
     u0: node('u0', null, 'user', ['仅有用户消息']),

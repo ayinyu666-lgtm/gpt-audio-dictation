@@ -704,6 +704,15 @@
   const saveStateRow = el('div', 'stateRow');
   saveStateRow.append(saveDot, saveStateText);
   const saveStatus = el('div', 'hint', '');
+  const attachmentStatus = el('div', 'hint', '');
+  attachmentStatus.setAttribute('role', 'status');
+  let attachmentSettingsReady = false;
+  const liveAttachments = !isGemini && ISOLATED ? globalThis.GadArchive?.createLiveAttachmentArchive({
+    currentUrl: () => location.href,
+    enabled: () => attachmentSettingsReady && settings.saveEnabled,
+    destination: () => ({ course: String(settings.saveCourse || '').trim(), subDir: sanitizeSubDir(settings.saveSubDir) }),
+    onStatus: (text) => { attachmentStatus.textContent = text; }
+  }) : null;
   const btnRetryBlocked = el('button', 'tiny', '重试失败段落');
   btnRetryBlocked.style.display = 'none';
   const btnClearBlocked = el('button', 'tiny', '清空失败记录');
@@ -790,10 +799,11 @@
     el('h4', '', '自动落盘'),
     saveStateRow,
     saveStatus,
+    ...(liveAttachments ? [attachmentStatus] : []),
     btnRetryBlocked,
     btnClearBlocked,
     retryCourseRow,
-    field(isGemini ? '归档 Gemini 回答' : '归档 GPT 回答', chkSave),
+    field(isGemini ? '归档 Gemini 回答' : liveAttachments ? '归档 GPT 回答和上传原件' : '归档 GPT 回答', chkSave),
     el('div', 'hint', '落盘位置按 ① → ② → ③ 选一遍就行：'),
     rootRow,
     subDirRow,
@@ -1261,6 +1271,10 @@
   chkSave.onchange = () => {
     settings.saveEnabled = chkSave.checked;
     settings.savePreferenceSet = true;
+    if (!chkSave.checked) {
+      liveAttachments?.clear();
+      attachmentStatus.textContent = '';
+    }
     saveSettings();
     pushConfig();
     if (chkSave.checked) pingWriter();
@@ -1738,7 +1752,12 @@
   window.addEventListener('message', (ev) => {
     const d = ev.data;
     if (!d || d.__gad !== true || d.dir !== 'ui') return;
-    if (d.type === 'status') { status = d.payload; gotStatus = true; render(); }
+    if (d.type === 'status') {
+      status = d.payload;
+      gotStatus = true;
+      liveAttachments?.observe(status);
+      render();
+    }
     else if (d.type === 'log') { logs.push(d.payload); if (logs.length > 300) logs.shift(); render(); }
     else if (d.type === 'state') { log_local('info', '状态：' + d.payload.label); }
     else if (d.type === 'settings') { settings = { ...settings, ...d.payload }; saveSettings(); render(); }
@@ -1747,6 +1766,7 @@
       const running = !!(d.payload && d.payload.running);
       if (status) { status.running = running; }
       if (!running && status) { status.state = 'off'; status.stateLabel = '已停止'; status.segMs = 0; }
+      if (!running) liveAttachments?.stop();
       if (ISOLATED && chrome.runtime && chrome.runtime.sendMessage) {
         try {
           chrome.runtime.sendMessage({ type: running ? 'claimRecorder' : 'releaseRecorder' }, () => {
@@ -1756,7 +1776,10 @@
       }
       render();
     }
-    else if (d.type === 'save') { relaySave(d.payload); }
+    else if (d.type === 'save') {
+      liveAttachments?.observeSave(d.payload);
+      relaySave(d.payload);
+    }
     else if (d.type === 'saveQueueState') {
       pageSaveState = {
         waitingIds: Array.isArray(d.payload && d.payload.waitingIds) ? d.payload.waitingIds : [],
@@ -1802,6 +1825,7 @@
       }
     });
     window.addEventListener('pagehide', () => {
+      liveAttachments?.clear();
       if (status && status.running && chrome.runtime && chrome.runtime.sendMessage) {
         try {
           chrome.runtime.sendMessage({ type: 'releaseRecorder' }, () => { void chrome.runtime.lastError; });
@@ -1834,6 +1858,8 @@
     }
     settings.saveCourse = courseStore.active || settings.saveCourse || '';
     await saveSettings();
+    attachmentSettingsReady = true;
+    liveAttachments?.observe(status);
     send('config', { ...settings, ...courseExtra() });
     send('autoJump', { enabled: settings.autoJumpNewSession !== false });
     send('autoInject', { enabled: settings.autoInjectPrompt !== false });

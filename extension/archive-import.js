@@ -231,7 +231,7 @@
   /* ============================ 会话 id ============================ */
 
   /**
-   * 会话 id 的唯一来源：URL /c/<id>。
+   * 会话 id 来自 URL /c/<id> 或项目会话 /g/<project>/c/<id>。
    * 只认 ChatGPT 的 https 地址；分享页 /share/ 不算。
    */
   function conversationId(href) {
@@ -239,7 +239,7 @@
       const url = new URL(String(href || ''), 'https://chatgpt.com');
       if (url.protocol !== 'https:') return '';
       if (url.hostname !== 'chatgpt.com' && url.hostname !== 'chat.openai.com') return '';
-      const match = /^\/c\/([A-Za-z0-9_-]+)\/?$/.exec(url.pathname);
+      const match = /^(?:\/g\/[^/]+)?\/c\/([A-Za-z0-9_-]+)\/?$/.exec(url.pathname);
       return match ? match[1] : '';
     } catch {
       return '';
@@ -427,10 +427,12 @@
     lines.push('- 日期：' + dayString(when) + '（' + WEEKDAY_ZH_FULL[when.getDay()] + '）');
     lines.push('- 开始时间：' + clock(when));
     if (record && record.href) lines.push('- 会话：' + record.href);
+    if (record && record.id && record.href && /\/g\/[^/]+\/c\//.test(record.href)) lines.push('- 会话 ID：' + record.id);
     lines.push('- 来源：GPT Audio Dictation（ChatGPT 网页音频转录与本地归档）');
     if (options.assessment && options.assessment.level !== 'full') {
       lines.push('- 完整性：内容不完整（' + (LEVEL_LABEL[options.assessment.level] || options.assessment.level) + '）');
     }
+    if (conv.attachmentWarning) lines.push('- 上传附件：' + conv.attachmentWarning);
     lines.push('');
     lines.push('---');
     lines.push('');
@@ -463,7 +465,7 @@
     };
     for (const message of messages) {
       if (!message) continue;
-      if (message.role === 'user') { flush(); user = message.text; answer = ''; }
+      if (message.role === 'user') { flush(); user = renderUserMessage(message); answer = ''; }
       else if (message.role === 'assistant') answer += (answer ? '\n\n' : '') + message.text;
     }
     flush();
@@ -680,6 +682,7 @@
       if (item && item.message) chain.push(item.message);
       node = item && item.parent;
     }
+    const attachmentBranchComplete = chain.length > 0 && !node;
     if (!chain.length) {
       linearized = false;
       for (const item of Object.values(mapping)) {
@@ -695,10 +698,12 @@
       const parts = message.content && Array.isArray(message.content.parts) ? message.content.parts : [];
       let text = parts.filter((part) => typeof part === 'string').join('\n').trim();
       if (!text && message.content && typeof message.content.text === 'string') text = message.content.text.trim();
-      if (!text) continue;
+      const files = role === 'user' && attachmentBranchComplete ? (globalThis.GadChatAttachments?.collect(message) || []) : [];
+      if (!text && !files.length) continue;
       messages.push({
         role,
         text,
+        ...(files.length ? { files } : {}),
         status: message.status || '',
         messageId: message.id || '',
         createTime: Number(message.create_time) || null
@@ -711,7 +716,8 @@
       source: 'api',
       isComplete: j.is_complete !== false,
       declaredTotal: Number.isFinite(Number(j.message_count)) ? Number(j.message_count) : null,
-      linearized
+      linearized,
+      attachmentBranchComplete
     };
   }
 
@@ -729,6 +735,8 @@
     });
     if (!res.ok) throw new Error('conversation_http_' + res.status);
     const json = await res.json();
+    const returnedId = json.conversation_id || json.id;
+    if (returnedId && returnedId !== id) throw new Error('conversation_id_mismatch');
     return normalizeConversationPayload(json, id);
   }
 
@@ -1004,6 +1012,7 @@
     if (Array.isArray(assessment.reasons) && assessment.reasons.length) {
       lines.push('- 完整性说明：' + assessment.reasons.join('；'));
     }
+    if (conv.attachmentWarning) lines.push('- 上传附件：' + conv.attachmentWarning);
     lines.push('- 导出工具：GPT Audio Dictation 归档 v' + ARCHIVE_VERSION);
     lines.push('');
     if (assessment.level !== 'full') {
@@ -1044,7 +1053,7 @@
     for (const message of messages) {
       if (message.role === 'user') {
         flush();
-        pendingUser = message.text;
+        pendingUser = renderUserMessage(message);
       } else if (message.role === 'assistant') {
         pendingAssistant.push(message.text);
       }
@@ -1203,6 +1212,221 @@
         resolve({ ok: false, error: '请在扩展浮动面板中使用会话归档' });
       }
     });
+  }
+
+  function attachmentError(error) {
+    return String(error?.message || error || '未收到写入确认')
+      .replace(/https?:\/\/[^\s]+/gi, '[链接]')
+      .replace(/Bearer\s+\S+/gi, '[凭证]')
+      .replace(/[\x00-\x1f\x7f]+/g, ' ')
+      .trim().slice(0, 180);
+  }
+
+  function attachmentLink(relativePath, allowParent = false) {
+    const path = String(relativePath || '').replaceAll('\\', '/');
+    const parts = path.split('/');
+    const directory = allowParent && parts[0] === '..' ? parts.shift() + '/' : '';
+    if (!parts.length || parts.some((part) => !part || part === '.' || part === '..' || /[:\x00-\x1f\x7f]/.test(part))) return '';
+    return directory + parts.map((part) => encodeURIComponent(part)
+      .replace(/[!'()*]/g, (char) => '%' + char.charCodeAt(0).toString(16).toUpperCase())).join('/');
+  }
+
+  function attachmentLabel(text) {
+    return String(text || '').replace(/[\x00-\x1f\x7f]+/g, ' ')
+      .replace(/[&<>]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[char])
+      .replace(/[\\[`\]*_]/g, '\\$&');
+  }
+
+  function renderUserMessage(message) {
+    const results = message.attachmentResults || (message.files || []).map((file) => ({ name: file.name }));
+    if (!results.length) return message.text;
+    const lines = results.map((item) => {
+      const name = attachmentLabel(item.name);
+      if (item.link) return '- [' + name + '](' + item.link + ')';
+      return '- ' + name + (item.error ? '（未保存：' + attachmentLabel(item.error) + '）' : '（原件未下载）');
+    });
+    return [message.text, '**上传附件**\n\n' + lines.join('\n')].filter(Boolean).join('\n\n');
+  }
+
+  async function archiveAttachment(file, context, canContinue = () => true) {
+    const name = file.name;
+    try {
+      const source = globalThis.GadChatAttachments;
+      const bytes = await source.getBytes(file, { conversationId: context.conversationId });
+      if (!canContinue()) return null;
+      const response = await archiveWriterRequest('writeAttachment', {
+        ...context,
+        name,
+        dataBase64: source.toBase64(bytes),
+        ...(Number.isSafeInteger(file.size) && file.size >= 0 ? { expectedSize: file.size } : {})
+      });
+      if (!response.ok) return { name, error: attachmentError(response.error), code: response.code, retryable: response.retryable !== false };
+      const link = attachmentLink(response.relativePath, !!context.course);
+      if (!link) return { name, error: '本地服务未返回有效的相对路径' };
+      return { name, link, relativePath: response.relativePath, duplicate: response.duplicate === true };
+    } catch (error) {
+      return { name, error: attachmentError(error), retryable: error?.retryable !== false };
+    }
+  }
+
+  function createLiveAttachmentArchive({ currentUrl, enabled, destination, onStatus,
+    now = Date.now, schedule = setTimeout }) {
+    const source = globalThis.GadChatAttachments;
+    if (!source) return null;
+    const scanInterval = 90_000;
+    const retryDelays = [5_000, 20_000];
+    let active = null;
+    let inFlight = null;
+
+    const establishedId = (url) => {
+      const id = conversationId(url);
+      return id.startsWith('local-') ? '' : id;
+    };
+    const pageScope = (url) => {
+      try {
+        const page = new URL(url);
+        const project = /^\/g\/[^/]+/.exec(page.pathname)?.[0] || '';
+        return page.origin + project;
+      } catch {
+        return '';
+      }
+    };
+    const valid = (run) => {
+      if (active !== run || !enabled() || !run.id) return false;
+      const href = currentUrl();
+      return establishedId(href) === run.id && pageScope(href) === run.scope;
+    };
+
+    function clear() {
+      if (!active) return;
+      active = null;
+      onStatus('');
+    }
+
+    async function scan(run) {
+      let messages;
+      try {
+        messages = await source.listConversation(run.id);
+        if (!Array.isArray(messages)) throw new Error('未读取到当前会话的附件列表');
+        run.listFailures = 0;
+      } catch (error) {
+        if (!valid(run)) return false;
+        run.listFailures += 1;
+        onStatus('上传附件检查失败。' + attachmentError(error));
+        return run.listFailures <= retryDelays.length;
+      }
+
+      let retry = false;
+      for (const message of messages) {
+        for (const file of message.files || []) {
+          if (!valid(run)) return false;
+          const key = file.id;
+          if (run.saved.has(key)) continue;
+          const previous = run.failed.get(key);
+          if (previous && (!previous.retryable || previous.attempts > retryDelays.length)) continue;
+          const result = await archiveAttachment(file, {
+            ...run.target, conversationId: run.id, ...(message.messageId ? { messageId: message.messageId } : {}),
+            ...(run.sessionStart ? { sessionStart: run.sessionStart } : {})
+          }, () => valid(run));
+          if (!result) return false;
+          if (result.link) {
+            run.saved.add(key);
+            run.failed.delete(key);
+          } else {
+            const attempts = (previous?.attempts || 0) + 1;
+            const retryable = result.retryable !== false;
+            run.failed.set(key, { ...result, attempts, retryable });
+            if (retryable && attempts <= retryDelays.length) retry = true;
+          }
+        }
+      }
+      if (!valid(run)) return false;
+      if (run.failed.size) {
+        const first = run.failed.values().next().value;
+        onStatus('已归档上传原件 ' + run.saved.size + ' 个，' + run.failed.size +
+          ' 个待处理。' + first.name + ' · ' + first.error +
+          (retry ? '。稍后自动重试。' : '。可从「会话归档」重试。'));
+      } else if (run.saved.size) {
+        onStatus('已归档 ChatGPT 上传原件 ' + run.saved.size + ' 个。');
+      }
+      return retry;
+    }
+
+    function tick(run, force = false) {
+      if (!valid(run)) return;
+      if (inFlight) {
+        if (force) run.followup = true;
+        return inFlight;
+      }
+      if (!force && (run.ended || now() - run.lastScan < scanInterval)) return;
+      run.lastScan = now();
+      inFlight = scan(run).then((retry) => {
+        if (!valid(run)) return;
+        if (!retry) {
+          run.retries = 0;
+          return;
+        }
+        if (run.timer || run.retries >= retryDelays.length) return;
+        run.timer = schedule(() => {
+          run.timer = null;
+          return tick(run, true);
+        }, retryDelays[run.retries++]);
+      }).finally(() => {
+        inFlight = null;
+        if (active?.followup) {
+          active.followup = false;
+          tick(active, true);
+        }
+      });
+      return inFlight;
+    }
+
+    function stop() {
+      if (!active || active.ended) return;
+      if (active.id && !valid(active)) { clear(); return; }
+      active.ended = true;
+      return tick(active, true);
+    }
+
+    return {
+      observe(status) {
+        if (!enabled()) { clear(); return; }
+        const href = currentUrl();
+        const scope = pageScope(href);
+        if (!status?.url || pageScope(status.url) !== scope ||
+            conversationId(status.url) !== conversationId(href)) return;
+        const id = establishedId(status.url);
+        if (active && (active.scope !== scope || (active.id && active.id !== id))) clear();
+        if (!status.running) return stop();
+        if (!active || active.ended) {
+          if (status.state !== 'recording' && status.state !== 'finalizing') return;
+          const target = destination();
+          if (!target.course) return;
+          active = {
+            id, scope, target, startedAt: now(), lastScan: -Infinity, saved: new Set(), failed: new Map(),
+            retries: 0, listFailures: 0, ended: false, followup: false, timer: null
+          };
+          onStatus('');
+        }
+        if (!active.id) active.id = id;
+        return tick(active);
+      },
+      observeSave(payload) {
+        if (!active || !enabled()) return;
+        const id = establishedId(payload?.url);
+        if (!id || id !== establishedId(currentUrl()) || pageScope(payload.url) !== active.scope) return;
+        if (!active.id && Number(payload.at) >= active.startedAt - 1000 &&
+            payload.course === active.target.course && now() - active.startedAt < 120_000) {
+          active.id = id;
+        }
+        if (active.id !== id) return;
+        const timestamp = Number(payload.sessionStart);
+        if (timestamp > 0 && timestamp <= 8.64e15) active.sessionStart = new Date(timestamp).toISOString();
+        if (active.lastScan === -Infinity) return tick(active, true);
+      },
+      stop,
+      clear
+    };
   }
 
   async function chooseArchiveFolderInWriter() {
@@ -1467,6 +1691,9 @@
     const files = [];
     const errors = [];
     const skipped = [];
+    const attachments = [];
+    const attachmentErrors = [];
+    const attachmentTarget = globalThis.GadChatAttachments && options.attachmentTarget;
     /*
      * 格式兼容：目标目录已有旧 writer 格式归档时，沿用旧格式，避免同一个课程目录
      * 出现两种命名/头部风格。existingEntries 由面板传入（文件名 + 已读文本）。
@@ -1476,14 +1703,15 @@
     const existingIds = collectExistingConversationIds(existingEntries);
     for (let i = 0; i < list.length; i += 1) {
       const record = list[i];
-      if (existingIds.has(record.id)) {
+      const alreadyArchived = existingIds.has(record.id);
+      if (alreadyArchived) {
         skipped.push({
           id: record.id,
           title: record.title,
           code: 'already_archived',
           message: '该会话已在目标目录归档过（按会话 id 识别），本次跳过以免重复'
         });
-        continue;
+        if (!attachmentTarget) continue;
       }
       const notify = (phase, extra) => {
         if (typeof options.onProgress === 'function') {
@@ -1497,6 +1725,10 @@
         conversation = await fetchConversation(record.id, options);
       } catch (e) {
         apiError = String(e && e.message || e);
+      }
+      if (alreadyArchived && !conversation?.attachmentBranchComplete) {
+        attachmentErrors.push({ record, error: '未能检查原件：' + attachmentError(apiError || '无法确认当前会话分支') });
+        continue;
       }
       if (!conversation || !conversation.messages || !conversation.messages.length) {
         const dom = scrapeVisibleConversation(options.document);
@@ -1518,9 +1750,33 @@
       }
       const assessment = assessCompleteness(conversation);
       const gate = checkSaveGate(assessment, !!options.allowIncomplete);
-      if (!gate.ok) {
+      if (!alreadyArchived && !gate.ok) {
         skipped.push({ id: record.id, title: record.title, code: gate.code, message: gate.message });
         notify('skipped');
+        continue;
+      }
+      if (attachmentTarget) {
+        if (!conversation.attachmentBranchComplete) {
+          conversation.attachmentWarning = '未能从当前会话分支核对上传原件。';
+          attachmentErrors.push({ record, error: conversation.attachmentWarning });
+        }
+        for (const message of conversation.messages) {
+          if (!message.files?.length) continue;
+          message.attachmentResults = [];
+          for (const file of message.files) {
+            notify('attachment', { name: file.name });
+            const result = await archiveAttachment(file, {
+              token: attachmentTarget.token, conversationId: record.id,
+              ...(message.messageId ? { messageId: message.messageId } : {})
+            });
+            message.attachmentResults.push(result);
+            if (result.link) attachments.push({ record, ...result });
+            else attachmentErrors.push({ record, ...result });
+          }
+        }
+      }
+      if (alreadyArchived) {
+        notify('done');
         continue;
       }
       /*
@@ -1544,7 +1800,7 @@
       ? legacyUniqueNames(files.map((file) => file.record))
       : uniqueFileNames(files.map((file) => file.record));
     files.forEach((file, index) => { file.name = names[index]; });
-    return { files, errors, skipped, legacyFormat: legacyMode };
+    return { files, errors, skipped, attachments, attachmentErrors, legacyFormat: legacyMode };
   }
 
   /** 旧格式批内重名处理：`YYYY-MM-DD 周X HH-mm (2).md`。 */
@@ -1850,23 +2106,38 @@
         const result = await archiveRecords(selected, {
           allowIncomplete: chkAllowIncomplete.checked,
           existingEntries: existing.entries,
+          attachmentTarget: target,
           now: options.now,
           origin: options.origin,
           onProgress: (progress) => {
             if (progress.phase === 'reading') {
               setStatus('正在读取第 ' + (progress.index + 1) + ' / ' + progress.total + ' 个会话\n' + progress.record.title);
+            } else if (progress.phase === 'attachment') {
+              setStatus('正在归档上传原件\n' + progress.record.title + ' · ' + progress.name);
             }
           }
         });
         const saved = await saveArchiveToFolder(result.files, target, (progress) => {
           setStatus('正在写入第 ' + progress.index + ' / ' + progress.total + ' 个文件\n' + progress.name);
         });
-        if (saved.folderExpired) state.target = null;
+        if (saved.folderExpired || result.attachmentErrors.some((item) => item.code === 'archive_folder_expired')) state.target = null;
 
         const lines = [];
         if (saved.files.length) lines.push('已保存 ' + saved.files.length + ' 个 Markdown 文件\n' + target.folder);
         const duplicateRecords = result.skipped.filter((item) => item.code === 'already_archived').concat(saved.skipped);
+        const completed = new Set(duplicateRecords.map((record) => record.id));
         if (duplicateRecords.length) lines.push(duplicateRecords.length + ' 个会话已在该文件夹归档。');
+        if (result.attachments.length) {
+          const count = result.attachments.filter((item) => !item.duplicate).length;
+          lines.push('已归档上传原件 ' + count + ' 个，已存在 ' + (result.attachments.length - count) + ' 个。');
+          const backfilled = result.attachments.filter((item) => !item.duplicate && completed.has(item.record.id));
+          if (backfilled.length) lines.push('已有会话补回的原件路径\n' + backfilled.map((item) => item.relativePath).join('\n'));
+        }
+        if (result.attachmentErrors.length) {
+          lines.push(result.attachmentErrors.map((item) => item.record.title +
+            (item.name ? ' · ' + item.name : '') + ' · ' + item.error).join('\n'));
+          lines.push('未保存的原件可通过再次点击「保存」重试。');
+        }
         const skipped = result.skipped.filter((item) => item.code !== 'already_archived');
         if (skipped.length) lines.push(skipped.map((item) => '未保存 ' + item.title + ' · ' + item.message).join('\n'));
         if (result.errors.length) lines.push(result.errors.map((item) => '读取失败 ' + item.title + ' · ' + item.message).join('\n'));
@@ -1876,8 +2147,8 @@
         if (unreadable) lines.push('有 ' + unreadable + ' 个已有 Markdown 文件无法核对。');
         setStatus(lines.join('\n') || '没有生成文件。');
 
-        const completed = new Set(duplicateRecords.map((record) => record.id));
         for (const { file } of saved.files) completed.add(file.record.id);
+        for (const item of result.attachmentErrors) completed.delete(item.record.id);
         state.records.forEach((record, index) => {
           if (completed.has(record.id)) record.checked = rowCheckboxes[index].checked = false;
         });
@@ -1942,6 +2213,7 @@
     // 写盘
     buildZip,
     saveArchive,
+    createLiveAttachmentArchive,
     // 总流程
     archiveRecords,
     // 页面读取

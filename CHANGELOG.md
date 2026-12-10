@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.5.4 - 2026-12-10
+
+- Fixed missing desktop transcripts in long ChatGPT conversations. The extension tracks the submitted message by its ID so it can save the matching reply when older turns scroll out of the page.
+- Preserved paragraph breaks and lists in saved ChatGPT replies.
+- Added local archiving for files uploaded to ChatGPT, including PDF documents, spreadsheets and images. A local link identifies each saved original. Missing originals are reported separately from the transcript.
+
 ## 1.5.3 - 2026-12-03
 
 - Fixed desktop live transcript saving and DOM archive fallback after ChatGPT's web DOM overhaul removed `MarkdownRoot` and `.markdown`:

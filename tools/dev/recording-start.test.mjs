@@ -13,11 +13,15 @@ function mockPage({
   promotePrompt = true,
   reportNavigation = false,
   startsHidden = false,
-  duplicateHiddenMic = false
+  duplicateHiddenMic = false,
+  transcriptDom = null,
+  nativeTranscribe = false,
+  localStorage = { length: 0, getItem: () => null, setItem() {}, removeItem() {} }
 } = {}) {
   let time = 100000;
   let timerId = 0;
   const timers = new Map();
+  const saves = [];
   const location = new URL(pathname, 'https://fixture.invalid');
   let receiveMessage;
   let receiveClick;
@@ -62,6 +66,10 @@ function mockPage({
     getAttribute: () => null,
     click() {
       sends += 1;
+      if (transcriptDom) {
+        composer.innerText = '';
+        ui = 'idle';
+      }
       if (!sendPrompt) return;
       composer.innerText = '';
       generating = true;
@@ -91,6 +99,7 @@ function mockPage({
       if (selector === 'button[aria-label="听写"]' && ui === 'idle') return duplicateHiddenMic ? hiddenMic : capture;
       if (selector === 'button[aria-label="正在启动听写；点击可取消"]' && ui === 'starting') return cancel;
       if (selector === 'button[aria-label="停止听写"]' && ui === 'recording') return cancel;
+      if (selector === 'button[aria-label="转录并发送"]' && nativeTranscribe && ui === 'recording') return send;
       if (selector === '[data-testid="send-button"]') return send;
       if (selector === 'button[aria-label="停止"]' && generating) return cancel;
       return null;
@@ -100,7 +109,7 @@ function mockPage({
       if (selector.startsWith('a[href="/"')) {
         return [{ click() { document.body.innerText = ''; navigate('/'); } }];
       }
-      return [];
+      return transcriptDom?.query(selector) || [];
     }
   };
   const window = {
@@ -108,7 +117,7 @@ function mockPage({
       assert.equal(type, 'message');
       receiveMessage = callback;
     },
-    postMessage() {},
+    postMessage(event) { if (event.type === 'save') saves.push(event.payload); },
     navigation: reportNavigation ? {
       addEventListener(type, callback) {
         assert.equal(type, 'currententrychange');
@@ -125,12 +134,11 @@ function mockPage({
       createAnalyser() {
         return {
           disconnect() {},
-          getFloatTimeDomainData(buffer) { samples += 1; buffer.fill(0.01); }
+          getFloatTimeDomainData(buffer) { samples += 1; buffer.fill(nativeTranscribe ? 0.08 : 0.01); }
         };
       }
     }
   };
-  const localStorage = { length: 0, getItem: () => null, setItem() {}, removeItem() {} };
   const schedule = (callback, delay, interval = 0) => {
     const id = ++timerId;
     timers.set(id, { callback, at: time + delay, interval });
@@ -139,6 +147,8 @@ function mockPage({
   const clear = (id) => timers.delete(id);
   runInNewContext(hook, {
     window, document, navigator, location, localStorage, URL,
+    Node: { DOCUMENT_POSITION_FOLLOWING: 4 },
+    getComputedStyle: (node) => ({ display: node.getAttribute('style') === 'display:none' ? 'none' : 'block' }),
     Date: class extends Date { static now() { return time; } },
     setTimeout: schedule,
     setInterval: (callback, delay) => schedule(callback, delay, delay),
@@ -163,6 +173,8 @@ function mockPage({
 
   return {
     command,
+    state: window.__gadMain,
+    saves,
     navigate,
     permission,
     stream,
@@ -172,7 +184,7 @@ function mockPage({
     counts: () => ({ starts, cancellations, sends, samples }),
     enableDictation() { micDisabled = false; },
     disableSend() { sendDisabled = true; },
-    finishTurn() { ui = 'idle'; composer.innerText = 'speech transcription'; },
+    finishTurn(text = 'speech transcription') { ui = 'idle'; composer.innerText = text; },
     limitReached() { document.body.innerText = '此对话已达到上限'; },
     async advanceBy(ms) {
       const until = time + ms;
@@ -1082,4 +1094,247 @@ test('processSaveQueue extracts new [data-response-body] ChatGPT DOM without Mar
   assert.equal(saves[0].user, 'Heute sprechen wir ueber Katalysatoren.');
   assert.equal(saves[0].assistant, '今天我们讨论催化剂。');
   assert.equal(saves[0].course, 'TestCourse');
+});
+
+function virtualTranscript() {
+  let nodes = [];
+  function add(attributes, text, parentElement = null, tagName = 'DIV') {
+    const node = {
+      nodeType: 1, tagName, parentElement, innerText: text,
+      getAttribute(name) { return attributes[name] ?? null; },
+      hasAttribute(name) { return Object.hasOwn(attributes, name); },
+      get firstElementChild() { return this.childNodes?.find((child) => child.nodeType === 1) || null; },
+      matches(selector) {
+        return selector.split(',').some((part) => {
+          part = part.trim();
+          if (part === tagName.toLowerCase()) return true;
+          if (part.startsWith('.')) return (attributes.class || '').split(' ').includes(part.slice(1));
+          const match = /^\[([^=\]]+)(?:="([^"]*)")?\]$/.exec(part);
+          return !!match && Object.hasOwn(attributes, match[1]) &&
+            (match[2] === undefined || attributes[match[1]] === match[2]);
+        });
+      },
+      closest(selector) {
+        for (let ancestor = this; ancestor; ancestor = ancestor.parentElement) {
+          if (ancestor.matches(selector)) return ancestor;
+        }
+        return null;
+      },
+      cloneNode() { return { innerText: text, querySelectorAll: () => [] }; },
+      compareDocumentPosition(other) { return nodes.indexOf(this) < nodes.indexOf(other) ? 4 : 2; }
+    };
+    nodes.push(node);
+    return node;
+  }
+  function addContent(element, content) {
+    element.childNodes = content.map((item) => {
+      if (typeof item === 'string') return { nodeType: 3, nodeValue: item };
+      const [tag, attributes, ...children] = item;
+      const child = add(attributes, '', element, tag.toUpperCase());
+      addContent(child, children);
+      return child;
+    });
+  }
+  return {
+    query: (selector) => nodes.filter((node) => node.matches(selector)),
+    show(rows) {
+      nodes = [];
+      for (const [id, user, answer, owner = id] of rows) {
+        const accepted = add({ 'data-accepted-prompt-id': id }, user);
+        add({ 'data-user-message-bubble': '' }, user, accepted);
+        if (answer !== undefined) {
+          const wrapper = add({ 'data-chatgpt-assistant-response': '', 'data-chatgpt-search-unit-key': owner + ':1:assistant' }, answer);
+          const body = add({ 'data-response-body': 'answer-' + id }, String(answer), wrapper);
+          if (Array.isArray(answer)) addContent(body, answer);
+        }
+      }
+    }
+  };
+}
+
+function fixtureStorage() {
+  const values = {};
+  Object.defineProperties(values, {
+    getItem: { value: (key) => values[key] ?? null },
+    setItem: { value: (key, value) => { values[key] = value; } },
+    removeItem: { value: (key) => { delete values[key]; } }
+  });
+  return values;
+}
+
+test('virtualized three-turn conversation binds a delayed native transcript by ID, resumes in its own chat and retries the same payload', async () => {
+  const transcriptDom = virtualTranscript();
+  const localStorage = fixtureStorage();
+  const pathname = '/g/' + 'long-course-name-'.repeat(8) + '/c/original';
+  const page = mockPage({ transcriptDom, pathname, localStorage, nativeTranscribe: true });
+  const a = ['id-a', 'Erster', 'First answer'];
+  const b = ['id-b', 'Zweiter', 'Second answer'];
+  const c = ['id-c', 'Wiederholung', 'Old answer'];
+  transcriptDom.show([a, b, c]);
+  page.command('config', { saveEnabled: true, saveCourse: 'TestCourse', maxSegmentSec: 20, minSpeechSec: 1 });
+  page.command('start');
+  await page.advanceBy(22000);
+  assert.equal(page.snapshot().sentCount, 1);
+  const job = page.state.saveQueue[0];
+  assert.equal(job.previousUserId, c[0]);
+  assert.equal(job.userMessageId, '');
+  assert.equal(job.userFingerprint, '');
+  assert.equal(page.saves.length, 0);
+  page.command('stop');
+
+  const d = ['id-d', 'Wiederholung'];
+  transcriptDom.show([b, c, d]);
+  await page.advanceBy(2200);
+  assert.equal(job.userMessageId, d[0]);
+  assert.equal(JSON.parse(localStorage.getItem('gad.pageSaveJob.v1:' + job.saveId)).userMessageId, d[0]);
+  assert.equal(page.saves.length, 0);
+  // A stale answer subtree attached after a new user must not be archived as theirs.
+  transcriptDom.show([b, c, [...d, 'Old answer', c[0]]]);
+  await page.advanceBy(6500);
+  assert.equal(page.saves.length, 0);
+
+  const resumed = mockPage({ transcriptDom, pathname, localStorage, reportNavigation: true });
+  resumed.command('config', { saveEnabled: true });
+  resumed.navigate('/c/another', { trustedLink: true });
+  transcriptDom.show([[d[0], d[1], 'Answer in another conversation']]);
+  await resumed.advanceBy(7000);
+  assert.equal(resumed.saves.length, 0);
+  resumed.navigate(pathname + '?model=alternate');
+  transcriptDom.show([b, c, [d[0], 'Changed transcript', 'Answer to the changed transcript']]);
+  await resumed.advanceBy(6500);
+  assert.equal(resumed.saves.length, 0);
+  transcriptDom.show([b, c, [...d, 'New answer']]);
+  await resumed.advanceBy(6500);
+  assert.equal(resumed.saves.length, 1);
+  const saved = resumed.saves[0];
+  assert.equal(saved.saveId, job.saveId);
+  assert.equal(saved.user, d[1]);
+  assert.equal(saved.assistant, 'New answer');
+  assert.equal(new URL(saved.url).pathname, pathname);
+  resumed.command('saveResult', { ok: false, saveId: saved.saveId, retryable: true, error: 'Offline' });
+  await resumed.advanceBy(6500);
+  assert.equal(resumed.saves.length, 2);
+  assert.deepEqual(resumed.saves[1], saved);
+  resumed.command('saveResult', { ok: true, saveId: saved.saveId });
+  assert.equal(localStorage.getItem('gad.pageSaveJob.v1:' + saved.saveId), null);
+});
+
+test('two delayed composer sends in a long URL keep distinct IDs and stay after the pre-send turn', async () => {
+  const transcriptDom = virtualTranscript();
+  const pathname = '/g/' + 'long-course-name-'.repeat(8) + '/c/same';
+  const page = mockPage({ transcriptDom, pathname });
+  const rows = [
+    ['one', 'First', 'First answer'], ['two', 'Repeated', 'Wrong old answer'], ['three', 'Third', 'Third answer']
+  ];
+  transcriptDom.show(rows);
+  page.command('config', { saveEnabled: true, saveCourse: 'TestCourse' });
+  page.command('start');
+  await page.advanceBy(1000);
+  assert.equal(page.state.segment.userTurnBase, 3);
+  for (const id of ['four', 'five']) {
+    page.finishTurn('Repeated');
+    await page.advanceBy(2000);
+    const job = page.state.saveQueue.at(-1);
+    assert.equal(job.userMessageId, '');
+    transcriptDom.show([['unrelated', 'Repeated', 'Wrong old answer']]);
+    await page.advanceBy(5500);
+    assert.equal(job.userMessageId, '');
+    rows.shift();
+    rows.push([id, 'Repeated', 'Only answer ' + id]);
+    transcriptDom.show(rows);
+    await page.advanceBy(6500);
+    assert.equal(job.userMessageId, id);
+  }
+  assert.deepEqual(page.saves.map((item) => item.assistant), ['Only answer four', 'Only answer five']);
+  assert.equal(new Set(page.saves.map((item) => item.saveId)).size, 2);
+  assert.ok(page.saves.every((item) => /^[a-zA-Z0-9._:-]{1,160}$/.test(item.saveId)));
+});
+
+test('archives ChatGPT answer paragraphs, list items, line breaks and code without interface text', async () => {
+  const transcriptDom = virtualTranscript();
+  const page = mockPage({ transcriptDom });
+  const previous = ['previous', 'Old transcript', 'Old answer'];
+  transcriptDom.show([previous]);
+  page.command('config', { saveEnabled: true, saveCourse: 'TestCourse' });
+  page.command('start');
+  await page.advanceBy(1000);
+  page.finishTurn('New transcript');
+  await page.advanceBy(2000);
+  page.command('stop');
+
+  transcriptDom.show([previous, ['current', 'New transcript', [
+    ['p', {}, 'Erster ', ['strong', {}, 'Absatz.']],
+    ['p', {}, 'Zweiter Absatz.', ['br', {}], 'Nächste Zeile.'],
+    ['ul', {}, ['li', {}, ['p', {}, 'Listenpunkt eins.']], ['li', {}, 'Listenpunkt zwei.']],
+    ['pre', {}, ['code', {}, 'if ready:\n    run()']],
+    ['button', {}, 'Copy'],
+    ['span', { class: 'sr-only' }, 'Generated answer'],
+    ['span', { 'aria-hidden': 'true' }, 'Aria hidden'],
+    ['span', { style: 'display:none' }, 'CSS hidden'],
+    ['span', { 'data-markdown-copy': 'exclude' }, 'Interface']
+  ]]]);
+  await page.advanceBy(6500);
+  assert.equal(page.saves.length, 1);
+  assert.equal(page.saves[0].assistant, [
+    'Erster Absatz.',
+    'Zweiter Absatz.\nNächste Zeile.',
+    '- Listenpunkt eins.\n- Listenpunkt zwei.',
+    'if ready:\n    run()'
+  ].join('\n\n'));
+});
+
+test('a late identical transcript cannot claim a user ID already bound by another pending job', async () => {
+  const transcriptDom = virtualTranscript();
+  const page = mockPage({ transcriptDom });
+  const previous = ['previous', 'Old transcript', 'Old answer'];
+  transcriptDom.show([previous]);
+  page.command('config', { saveEnabled: true, saveCourse: 'TestCourse' });
+  page.command('start');
+  await page.advanceBy(1000);
+  for (let i = 0; i < 2; i += 1) {
+    page.finishTurn('Repeated');
+    await page.advanceBy(2500);
+  }
+  page.command('stop');
+  assert.equal(page.state.saveQueue.length, 2);
+
+  const first = ['first', 'Repeated', 'First answer'];
+  transcriptDom.show([previous, first]);
+  await page.advanceBy(6500);
+  assert.deepEqual(page.saves.map((item) => item.assistant), ['First answer']);
+  page.command('saveResult', { ok: true, saveId: page.saves[0].saveId });
+  await page.advanceBy(6500);
+  assert.equal(page.saves.length, 1);
+
+  transcriptDom.show([previous, first, ['second', 'Repeated', 'Second answer']]);
+  await page.advanceBy(6500);
+  assert.deepEqual(page.saves.map((item) => item.assistant), ['First answer', 'Second answer']);
+});
+
+test('only the current blank-chat visit can migrate a save through the provisional route', async () => {
+  const transcriptDom = virtualTranscript();
+  const project = '/g/fixture/project?model=fixture';
+  const page = mockPage({ transcriptDom, pathname: project, reportNavigation: true });
+  page.command('config', { saveEnabled: true, saveCourse: 'TestCourse' });
+  async function sendFirst() {
+    page.command('start');
+    await page.advanceBy(1000);
+    page.finishTurn('Repeated');
+    await page.advanceBy(2000);
+    page.command('stop');
+    return page.state.saveQueue.at(-1);
+  }
+  const old = await sendFirst();
+  page.navigate('/g/fixture/c/other', { trustedLink: true });
+  page.navigate(project, { trustedLink: true });
+  const current = await sendFirst();
+  page.navigate('/g/fixture/c/local-fixture');
+  page.navigate('/g/fixture/c/created', { navigationType: 'replace' });
+  transcriptDom.show([['accepted', 'Repeated', 'New project answer']]);
+  await page.advanceBy(6500);
+  assert.notEqual(current.saveId, old.saveId);
+  assert.equal(page.saves.length, 1);
+  assert.equal(page.saves[0].saveId, current.saveId);
+  assert.equal(new URL(page.saves[0].url).pathname, '/g/fixture/c/created');
+  assert.equal(new URL(old.url).pathname, '/g/fixture/project');
 });

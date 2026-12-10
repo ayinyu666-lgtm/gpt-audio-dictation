@@ -6,7 +6,7 @@ Please report a vulnerability privately through GitHub Security Advisories rathe
 
 ## Local data
 
-The extension reads the transcript and the following GPT answer only when local archiving is enabled. The writer stores files locally and listens only on `127.0.0.1`.
+During dictation, enabling local archiving allows the extension to read transcripts, replies and uploaded files from the active ChatGPT conversation. Manual archiving reads the conversations selected by the user. The signed-in browser retrieves available originals from ChatGPT. The writer stores the results locally and listens only on `127.0.0.1`.
 
 Never commit:
 

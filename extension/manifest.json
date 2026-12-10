@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "GPT Audio Dictation",
-  "version": "1.5.3",
+  "version": "1.5.4",
   "description": "Automate ChatGPT and Gemini web dictation, segment long audio, and archive paired transcripts locally. Windows-first.",
   "homepage_url": "https://github.com/ayinyu666-lgtm/gpt-audio-dictation",
   "minimum_chrome_version": "116",
@@ -52,6 +52,7 @@
         "https://chat.openai.com/*"
       ],
       "js": [
+        "chatgpt-attachments.js",
         "archive-import.js",
         "panel.js"
       ],

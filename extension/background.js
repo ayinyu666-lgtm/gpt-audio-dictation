@@ -140,13 +140,19 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
   }
 
   if (msg.type === 'archiveWriter') {
-    const paths = { chooseFolder: '/archive/choose-folder', readFolder: '/archive/read-folder', writeFile: '/archive/write-file' };
+    const paths = {
+      chooseFolder: '/archive/choose-folder',
+      readFolder: '/archive/read-folder',
+      writeFile: '/archive/write-file',
+      writeAttachment: '/archive/write-attachment'
+    };
     if (!Object.hasOwn(paths, msg.action)) {
       respond({ ok: false, error: '未知的会话归档请求' });
       return false;
     }
     (async () => {
-      const result = await postToWriter(paths[msg.action], msg.payload || {}, 20000, { 'x-gad-archive': '1' });
+      const timeout = msg.action === 'writeAttachment' ? 90000 : 20000;
+      const result = await postToWriter(paths[msg.action], msg.payload || {}, timeout, { 'x-gad-archive': '1' });
       respond(result.status ? result : { ...result, error: '无法连接本地落盘服务，请启动 writer\\start-writer.bat' });
     })();
     return true;

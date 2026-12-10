@@ -154,6 +154,8 @@
   };
   window.__gadMain = S;
   let recordingPath = location.pathname;
+  let recordingHref = location.href;
+  let saveRouteVisit = 0;
   let routeMic = { pending: 0 };
   let activeRun = null;
   let queuedPrompt = null;
@@ -190,6 +192,7 @@
     try {
       const u = new URL(String(value || location.href), location.href);
       u.hash = '';
+      if (!gemini && conversationIdFromHref(u.href)) u.search = '';
       return u.href;
     } catch {
       return String(value || location.href);
@@ -245,10 +248,12 @@
     if (!fromOwnedProvisional && !rootToConversationRoute(fromRoute, toRoute)) return false;
     let changed = 0;
     for (const job of S.saveQueue) {
+      if (job.blocked || job.tabSessionId !== TAB_SESSION_ID || job.routeVisit !== saveRouteVisit - 1) continue;
       if ((job.routeKey || queueRouteKey(job.url)) !== fromRoute) continue;
       if (now() - (Number(job.queuedAt) || 0) > SAVE_ROUTE_MIGRATION_MAX_AGE_MS) continue;
       job.routeKey = toRoute;
       job.url = location.href;
+      job.routeVisit = saveRouteVisit;
       changed += 1;
     }
     if (changed) persistSaveQueue();
@@ -270,6 +275,9 @@
         course: job.course || '',
         subDir: job.subDir,
         userOrdinal: Number(job.userOrdinal) || 0,
+        previousUserId: job.previousUserId || '',
+        excludedUserIds: job.excludedUserIds || [],
+        userMessageId: job.userMessageId || '',
         userFingerprint: job.userFingerprint || '',
         userLooseFingerprint: job.userLooseFingerprint || '',
         userFingerprintSource: job.userFingerprintSource || '',
@@ -329,12 +337,15 @@
         })
         .map((job) => ({
           ...job,
-          routeKey: job.routeKey || queueRouteKey(job.url),
+          routeKey: queueRouteKey(job.routeKey || job.url),
           tabSessionId: String(job.tabSessionId || ''),
           queuedAt: Number(job.queuedAt) || now(),
           submittedAt: Number(job.submittedAt) || 0,
           course: String(job.course || ''),
           userOrdinal: Number(job.userOrdinal) || 0,
+          previousUserId: String(job.previousUserId || ''),
+          excludedUserIds: Array.isArray(job.excludedUserIds) ? job.excludedUserIds : [],
+          userMessageId: String(job.userMessageId || ''),
           userFingerprint: String(job.userFingerprint || ''),
           userFingerprintSource: String(job.userFingerprintSource || ''),
           blocked: job.blocked === true,
@@ -488,6 +499,7 @@
           // 上一次若因输入框指纹不准而失败，重试时回到稳定的页面轮次匹配。
           if (job.userFingerprintSource === 'composer') {
             job.userFingerprint = '';
+            job.userLooseFingerprint = '';
             job.userFingerprintSource = '';
           }
           job.blocked = false;
@@ -530,6 +542,7 @@
           if (!job.course) job.course = course;
           if (job.userFingerprintSource === 'composer') {
             job.userFingerprint = '';
+            job.userLooseFingerprint = '';
             job.userFingerprintSource = '';
           }
           job.blocked = false;
@@ -1113,7 +1126,7 @@
       S.segmentIndex += 1;
       S.segment = {
         index: S.segmentIndex,
-        userTurnBase: outerMatches(USER_MESSAGE_SELECTOR).length,
+        ...saveTurnBaseline(),
         saveCourse: String(S.settings.saveCourse || ''),
         startTs: now(),
         lastTs: now(),
@@ -1163,7 +1176,7 @@
     S.segmentIndex += 1;
     S.segment = {
       index: S.segmentIndex,
-      userTurnBase: outerMatches(USER_MESSAGE_SELECTOR).length,
+      ...saveTurnBaseline(),
       saveCourse: String(S.settings.saveCourse || ''),
       startTs: now(),
       lastTs: now(),
@@ -1298,6 +1311,11 @@
      * 新版「停止听写」是"放弃"语义（点了转写文字就没了），绝不能拿来收口。
      */
     const geminiBefore = gemini ? outerMatches(USER_MESSAGE_SELECTOR) : null;
+    if (viaClick && !gemini && S.settings.saveEnabled) {
+      Object.assign(seg, saveTurnBaseline());
+      const text = ui.composerText;
+      if (text) S.pendingComposerText = text;
+    }
     const dispatchAttempted = viaClick ? (click('transcribeSend') || click('send')) : false;
     syncRecordingRoute();
     if (S.segment !== seg) return;
@@ -1341,6 +1359,7 @@
       if (ui.composerText) {
         log(gemini ? 'info' : 'warn', gemini ? 'Gemini 转录已完成，发送当前段' : '文字留在输入框里没自动发出去，补点一次“发送”');
         captureComposerTextForSave();
+        if (!gemini && S.settings.saveEnabled) Object.assign(p.seg, saveTurnBaseline());
         const fallbackDispatched = click('send');
         syncRecordingRoute();
         if (S.pending !== p) return;
@@ -1455,6 +1474,7 @@
   const USER_MESSAGE_SELECTOR = gemini?.userSelector || '[class~="group/user-message"]';
   const ANSWER_TEXT_SELECTOR = gemini?.answerSelector || '[class*="MarkdownRoot"]';
   const CHATGPT_USER_SELECTORS = [
+    '[data-user-message-bubble]',
     '[class~="group/user-message"]',
     '[data-accepted-prompt-id]',
     '[data-message-author-role="user"]',
@@ -1468,6 +1488,12 @@
     '[data-message-author-role="assistant"]'
   ];
   const COMPOSER_SELECTOR = 'div.ProseMirror[contenteditable="true"]';
+  const TEXT_EXCLUDED_SELECTOR = 'button, [role="button"], svg, .sr-only, [hidden], [aria-hidden="true"], [data-conversation-role], [data-markdown-copy="exclude"]';
+  const ANSWER_PARAGRAPHS = new Set([
+    'P', 'DIV', 'SECTION', 'BLOCKQUOTE', 'PRE', 'UL', 'OL',
+    'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'TABLE'
+  ]);
+  const ANSWER_LINES = new Set(['LI', 'TR']);
 
   function outerMatches(selector) {
     return Array.from(document.querySelectorAll(selector)).filter((node) => {
@@ -1476,24 +1502,99 @@
     });
   }
 
-  function firstOuterMatches(selectors) {
+  function preferredMessageNodes(selectors) {
+    const chosen = new Set();
+    const ancestors = new Set();
     for (const selector of selectors) {
-      const found = outerMatches(selector);
-      if (found.length) return found;
+      for (const node of outerMatches(selector)) {
+        if (chosen.has(node) || ancestors.has(node)) continue;
+        let parent = node.parentElement;
+        while (parent && !chosen.has(parent)) parent = parent.parentElement;
+        if (parent) continue;
+        chosen.add(node);
+        for (parent = node.parentElement; parent; parent = parent.parentElement) ancestors.add(parent);
+      }
     }
-    return [];
+    return [...chosen].sort((a, b) => follows(a, b) ? 1 : -1);
+  }
+
+  function userMessageNodes() {
+    return gemini ? outerMatches(USER_MESSAGE_SELECTOR) : preferredMessageNodes(CHATGPT_USER_SELECTORS);
+  }
+
+  function acceptedPromptId(node) {
+    const owner = node?.closest?.('[data-accepted-prompt-id]') || node?.querySelector?.('[data-accepted-prompt-id]');
+    return owner?.getAttribute('data-accepted-prompt-id') || '';
+  }
+
+  function saveTurnBaseline() {
+    if (!S.settings.saveEnabled) return { userTurnBase: 0 };
+    const users = userMessageNodes();
+    return { userTurnBase: users.length, previousUserId: gemini ? '' : acceptedPromptId(users.at(-1)) };
   }
 
   function cleanNodeText(node) {
     if (!node) return '';
     try {
       const clone = node.cloneNode(true);
-      clone.querySelectorAll('button, [role="button"], svg, .sr-only, [data-conversation-role], [data-markdown-copy="exclude"]')
+      clone.querySelectorAll(TEXT_EXCLUDED_SELECTOR)
         .forEach((item) => item.remove());
       return String(clone.innerText || clone.textContent || '').trim();
     } catch {
       return String(node.innerText || node.textContent || '').trim();
     }
+  }
+
+  function cleanAnswerText(node) {
+    if (!node.childNodes) return cleanNodeText(node);
+    // Detached clones lose the browser's paragraph and line-break boundaries.
+    let result = '';
+    let newlines = 0;
+    function append(text, preserveSpace = false) {
+      if (!preserveSpace) {
+        text = text.replace(/[ \t\r\n\f]+/g, ' ');
+        if (newlines || !result || result.endsWith(' ')) text = text.trimStart();
+      }
+      if (!text) return;
+      if (newlines && result) result = result.replace(/[ \t]+$/, '') + '\n'.repeat(newlines);
+      newlines = 0;
+      result += text;
+    }
+    function visit(element, lists = [], inCode = false, firstListParagraph = false) {
+      if (element.nodeType === 3) {
+        append(element.nodeValue || '', inCode);
+        return;
+      }
+      if (element.nodeType !== 1 || (element !== node && element.matches(TEXT_EXCLUDED_SELECTOR))) return;
+      if (typeof getComputedStyle === 'function') {
+        const style = getComputedStyle(element);
+        if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return;
+      }
+      const tag = element.tagName;
+      if (tag === 'BR') {
+        newlines += 1;
+        return;
+      }
+      const list = tag === 'UL' || tag === 'OL';
+      const breaks = (list && lists.length) || firstListParagraph ? 1
+        : ANSWER_PARAGRAPHS.has(tag) ? 2 : ANSWER_LINES.has(tag) ? 1 : 0;
+      if (breaks && !firstListParagraph) newlines = Math.max(newlines, breaks);
+      if (tag === 'LI' && lists.length) {
+        const current = lists.at(-1);
+        append('  '.repeat(lists.length - 1) + (current.ordered ? current.next++ + '. ' : '- '), true);
+      }
+      if ((tag === 'TH' || tag === 'TD') && element.previousElementSibling) append(' | ');
+      const childrenLists = list
+        ? [...lists, { ordered: tag === 'OL', next: element.hasAttribute('start') ? element.start : 1 }]
+        : lists;
+      for (const child of element.childNodes) {
+        const startsListItem = tag === 'LI' && child.tagName === 'P' && child === element.firstElementChild;
+        visit(child, childrenLists, inCode || tag === 'PRE', startsListItem);
+      }
+      if (breaks) newlines = Math.max(newlines, breaks);
+    }
+    visit(node);
+    return result.replace(/[\r\n]+$/, '').trimEnd();
   }
 
   function textFingerprint(text) {
@@ -1525,13 +1626,13 @@
     !!(earlier.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING);
 
   /*
-   * ChatGPT 当前 DOM 没有稳定的消息 ID；一个用户消息又可能命中两层同名节点。
-   * 这里只取最外层节点，并把“用户消息 -> 它之后、下一条用户消息之前的回答”
+   * 新版 ChatGPT 使用 accepted prompt ID，旧版按用户消息位置和文本指纹配对。
+   * 每个子树只取一个优先匹配的正文节点，并把“用户消息 -> 它之后、下一条用户消息之前的回答”
    * 配成一轮。保存队列按轮次取值，积压多段时也不会全部拿最后一条回答。
    */
   function chatTurns() {
-    const users = gemini ? outerMatches(USER_MESSAGE_SELECTOR) : firstOuterMatches(CHATGPT_USER_SELECTORS);
-    const answers = gemini ? outerMatches(ANSWER_TEXT_SELECTOR) : firstOuterMatches(CHATGPT_ANSWER_SELECTORS);
+    const users = userMessageNodes();
+    const answers = gemini ? outerMatches(ANSWER_TEXT_SELECTOR) : preferredMessageNodes(CHATGPT_ANSWER_SELECTORS);
     // 我们注入的任务提示词也是一条用户消息，绝不能让它被当成一段转录落盘
     const injectedFp = S.injectedText ? textFingerprint(S.injectedText) : '';
     const injectedLoose = S.injectedText ? looseFingerprint(S.injectedText) : '';
@@ -1540,10 +1641,16 @@
     const promptLoose = promptText ? looseFingerprint(promptText) : '';
     return users.map((node, index) => {
       const nextUser = users[index + 1] || null;
-      const answerNodes = answers.filter((answer) =>
-        follows(answer, node) && (!nextUser || follows(nextUser, answer)));
+      const userMessageId = gemini ? '' : acceptedPromptId(node);
+      const answerNodes = answers.filter((answer) => {
+        if (!follows(answer, node) || (nextUser && !follows(nextUser, answer))) return false;
+        if (!userMessageId) return true;
+        const key = answer.closest('[data-chatgpt-search-unit-key]')?.getAttribute('data-chatgpt-search-unit-key');
+        const owner = /^(.+):\d+:assistant$/.exec(key || '');
+        return !owner || owner[1] === userMessageId;
+      });
       const userText = (gemini?.userText || cleanNodeText)(node);
-      const answerText = answerNodes.map(gemini?.answerText || cleanNodeText).filter(Boolean).join('\n\n');
+      const answerText = answerNodes.map(gemini?.answerText || cleanAnswerText).filter(Boolean).join('\n\n');
       const fp = textFingerprint(userText);
       const loose = looseFingerprint(userText);
       const isInjected =
@@ -1551,6 +1658,7 @@
         (promptFp && fp === promptFp) || (promptLoose && loose === promptLoose);
       return {
         ordinal: index + 1,
+        userMessageId,
         userText,
         answerText,
         fingerprint: fp,
@@ -1597,22 +1705,20 @@
 
   function queueSave(seg) {
     if (!S.settings.saveEnabled) return;
-    const saveId = 's-' + String([location.href, S.sessionStart || seg.startTs, seg.index]
-      .join('|')).replace(/[^a-zA-Z0-9._:-]/g, '_').slice(0, 140);
+    const saveId = ['s', TAB_SESSION_ID, S.sessionStart || seg.startTs, seg.index].join('-');
     const routeKey = queueRouteKey(location.href);
     const turns = chatTurns();
     const previousOrdinal = Number(S.lastQueuedUserOrdinalByRoute[routeKey]) || 0;
     const userOrdinal = Math.max(previousOrdinal, Number(seg.userTurnBase) || 0) + 1;
     S.lastQueuedUserOrdinalByRoute[routeKey] = userOrdinal;
-    const visibleTurn = turns.find((turn) => turn.ordinal === userOrdinal && !turn.isInjected);
     const composerText = S.pendingComposerText;
-    const capturedFingerprint = composerText ? textFingerprint(composerText) : (visibleTurn?.fingerprint || '');
-    S.saveQueue.push({
+    const job = {
       saveId,
       index: seg.index,
       at: seg.startTs,
       url: location.href,
       routeKey,
+      routeVisit: saveRouteVisit,
       tabSessionId: TAB_SESSION_ID,
       queuedAt: now(),
       // 这节课的起始时刻：本地服务用它来定文件名，所以它中途重启也不会换文件
@@ -1623,16 +1729,24 @@
       course: String(seg.saveCourse || ''),
       subDir: saveTarget().subDir,
       userOrdinal,
-      userFingerprint: capturedFingerprint,
-      userLooseFingerprint: composerText ? looseFingerprint(composerText) : (visibleTurn?.loose || ''),
-      userFingerprintSource: composerText ? 'composer' : (visibleTurn ? 'ordinal' : ''),
+      previousUserId: seg.previousUserId || '',
+      excludedUserIds: S.saveQueue
+        .filter((item) => item.routeKey === routeKey && item.userMessageId)
+        .map((item) => item.userMessageId),
+      userMessageId: '',
+      userFingerprint: composerText ? textFingerprint(composerText) : '',
+      userLooseFingerprint: composerText ? looseFingerprint(composerText) : '',
+      userFingerprintSource: composerText ? 'composer' : '',
       blocked: false,
       lastError: '',
       lastSeen: '',
       stable: 0,
       busy: false,
       submittedAt: 0
-    });
+    };
+    const visibleTurn = resolveJobTurn(job, turns);
+    if (visibleTurn) bindJobTurn(job, visibleTurn);
+    S.saveQueue.push(job);
     S.pendingComposerText = '';
     persistSaveQueue();
     if (S.saveQueue.length > 100) {
@@ -1642,17 +1756,43 @@
 
   // A delayed DOM update must not assign the previous transcript or the startup prompt.
   function resolveJobTurn(job, turns) {
-    const usable = turns.filter((item) => !item.isInjected && item.userText);
+    let usable = turns.filter((item) => !item.isInjected && item.userText);
     if (!usable.length) return null;
+    if (job.userMessageId) {
+      return usable.find((item) => item.userMessageId === job.userMessageId &&
+        (!job.userFingerprint || item.fingerprint === job.userFingerprint)) || null;
+    }
+    usable = usable.filter((item) => !item.userMessageId || !job.excludedUserIds?.includes(item.userMessageId));
+    if (job.previousUserId) {
+      const anchor = turns.find((item) => item.userMessageId === job.previousUserId);
+      if (!anchor) return null;
+      usable = usable.filter((item) => item.userMessageId && item.ordinal > anchor.ordinal);
+      if (!job.userFingerprint && !job.userLooseFingerprint) return usable.length === 1 ? usable[0] : null;
+    }
     const byOrdinal = usable.find((item) => item.ordinal === job.userOrdinal);
     const exact = job.userFingerprint
       ? usable.filter((item) => item.fingerprint === job.userFingerprint) : [];
     const loose = job.userLooseFingerprint
       ? usable.filter((item) => item.loose === job.userLooseFingerprint) : [];
     const matches = exact.length ? exact : loose;
-    if (matches.length) return matches.includes(byOrdinal) ? byOrdinal : (matches.length === 1 ? matches[0] : null);
+    if (matches.length) {
+      if (matches.length === 1) return matches[0];
+      return !job.previousUserId && matches.includes(byOrdinal) ? byOrdinal : null;
+    }
     if (job.userFingerprint || job.userLooseFingerprint) return null;
     return now() - (Number(job.queuedAt) || 0) <= 90000 ? (byOrdinal || null) : null;
+  }
+
+  function bindJobTurn(job, turn) {
+    job.userFingerprint = turn.fingerprint;
+    job.userLooseFingerprint = turn.loose;
+    job.userFingerprintSource = 'message';
+    if (!turn.userMessageId) return;
+    job.userMessageId = turn.userMessageId;
+    for (const other of S.saveQueue) {
+      if (other.routeKey !== job.routeKey || other.userMessageId) continue;
+      if (!other.excludedUserIds.includes(turn.userMessageId)) other.excludedUserIds.push(turn.userMessageId);
+    }
   }
   /*
    * 处理待保存队列。
@@ -1668,25 +1808,10 @@
     if (!S.settings.saveEnabled) return;
     const currentRoute = queueRouteKey(location.href);
 
-    let candidates = S.saveQueue.filter((item) =>
+    const candidates = S.saveQueue.filter((item) =>
       !item.blocked && (item.routeKey || queueRouteKey(item.url)) === currentRoute);
 
-    // 当前路由上没有待办时，仅在同一标签页内迁移老的空白会话段落（防止跨标签页抢占）
-    if (!candidates.length) {
-      const migratable = S.saveQueue.find((item) => {
-        if (item.blocked) return false;
-        if (!item.tabSessionId || item.tabSessionId !== TAB_SESSION_ID) return false;
-        const itemRoute = item.routeKey || queueRouteKey(item.url);
-        return rootToConversationRoute(itemRoute, currentRoute) &&
-          now() - (Number(item.queuedAt) || 0) <= SAVE_ROUTE_MIGRATION_MAX_AGE_MS;
-      });
-      if (migratable) {
-        migratable.routeKey = currentRoute;
-        migratable.url = location.href;
-        persistSaveQueue();
-      }
-      return;
-    }
+    if (!candidates.length) return;
 
     const turns = chatTurns();
     const generating = gemini
@@ -1714,13 +1839,15 @@
         continue;
       }
       if (job.missedAt) { job.missedAt = 0; dirty = true; }
-      if (!job.userFingerprint || job.userFingerprint !== turn.fingerprint) {
-        job.userFingerprint = turn.fingerprint;
+      if ((!job.userMessageId && turn.userMessageId) || job.userFingerprint !== turn.fingerprint) {
+        bindJobTurn(job, turn);
         dirty = true;
       }
 
       const answer = turn.answerText;
       if (generating || !answer) {
+        job.lastSeen = '';
+        job.stable = 0;
         if (now() - job.queuedAt > SAVE_ANSWER_TIMEOUT_MS) {
           job.blocked = true;
           job.lastError = '对应回答超过 10 分钟仍未完整出现，已保留待处理记录';
@@ -1927,26 +2054,6 @@
     return false;
   }
 
-  /** 把不属于当前会话的落盘任务冻住，别让它们每 1.5 秒空转还永不超时。 */
-  function freezeForeignQueueJobs(currentRouteKey) {
-    let changed = 0;
-    for (const job of S.saveQueue) {
-      const jobRoute = job.routeKey || queueRouteKey(job.url);
-      if (jobRoute === currentRouteKey) continue;
-      if (job.blocked) continue;
-      job.blocked = true;
-      job.busy = false;
-      job.submittedAt = 0;
-      job.lastError = '会话已切换，原轮次已不在当前页面';
-      changed += 1;
-    }
-    if (!changed) return 0;
-    persistSaveQueue();
-    postSaveQueueState(true);
-    log('warn', changed + ' 段属于旧会话，已标记为待处理（面板可一键清空）');
-    return changed;
-  }
-
   /** 切走之前把还没发出去的这段抢救一下：点「转录并发送」，让它跟着旧会话发出去。 */
   function rescuePendingSegment() {
     const p = S.pending;
@@ -2145,7 +2252,10 @@
 
   function syncRecordingRoute(navigationType) {
     const path = location.pathname;
-    if (path === recordingPath) return;
+    if (path === recordingPath) {
+      recordingHref = location.href;
+      return;
+    }
     const manualNavigation = navigationType === 'traverse' ||
       (openChatIntent?.path === path && now() - openChatIntent.at <= FIRST_SUBMISSION_ROUTE_WAIT_MS);
     const sameScope = routeScopePrefix(recordingPath) === routeScopePrefix(path);
@@ -2158,19 +2268,22 @@
       !!conversationIdFromHref(location.href) && !isProvisionalConversationPath(path);
     const continuedJump = S.running && expectedNewChat && isNewChatUrl(location.href) &&
       now() - S.jumpedAt < JUMP_COOLDOWN_MS && !manualNavigation;
-    const oldPath = recordingPath;
+    const oldHref = recordingHref;
     recordingPath = path;
+    recordingHref = location.href;
+    saveRouteVisit += 1;
     rootSubmissionAt = 0;
     openChatIntent = null;
     expectedNewChat = false;
     pageStartupAllowed = false;
     ownedProvisionalPath = '';
     if (firstSubmission) {
+      migrateRootQueueJobs(oldHref, location.href);
       if (!gemini && isProvisionalConversationPath(path)) ownedProvisionalPath = path;
       return;
     }
     if (provisionalResolved) {
-      migrateRootQueueJobs(new URL(oldPath, location.href).href, location.href, true);
+      migrateRootQueueJobs(oldHref, location.href, true);
       return;
     }
 
@@ -2212,34 +2325,13 @@
   }, true);
   window.navigation?.addEventListener('currententrychange', (event) => syncRecordingRoute(event.navigationType));
 
-  // 落盘队列保留自己的路由迁移和冻结规则。
   let lastHref = location.href;
   S.lastConversationId = conversationIdFromHref(lastHref);
   setInterval(() => {
     syncRecordingRoute();
     if (location.href !== lastHref) {
-      const previousHref = lastHref;
       lastHref = location.href;
-      const previousRoute = queueRouteKey(previousHref);
-      const currentRoute = queueRouteKey(lastHref);
-      const previousId = S.lastConversationId;
-      const currentId = conversationIdFromHref(lastHref);
-      S.lastConversationId = currentId;
-
-      const firstChatTransition = rootToConversationRoute(previousRoute, currentRoute);
-      // 会话 → 会话：这是"换了一个会话"，不是发送结果
-      const conversationChanged = !!previousId && !!currentId && previousId !== currentId;
-
-      if (firstChatTransition) {
-        // / → /c/... 是正常发送结果，把老路由上的任务迁过来，别让它们卡住
-        migrateRootQueueJobs(previousHref, lastHref);
-      }
-
-      if (conversationChanged) {
-        // 旧会话的轮次再也匹配不上了：冻住它们，别每 1.5 秒空转扫描
-        freezeForeignQueueJobs(currentRoute);
-      }
-
+      S.lastConversationId = conversationIdFromHref(lastHref);
       postStatus();
     }
   }, 600);

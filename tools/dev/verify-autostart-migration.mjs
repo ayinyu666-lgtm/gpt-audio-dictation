@@ -23,7 +23,9 @@ for (let i = src.indexOf('{', start); i < src.length; i += 1) {
     if (depth === 0) { end = i + 1; break; }
   }
 }
-const block = src.slice(start, end) + ';';
+const helpersStart = src.indexOf('  const sanitizeSubDir =');
+if (helpersStart < 0 || helpersStart >= start) throw new Error('找不到设置加载所需的目录清洗函数');
+const block = src.slice(helpersStart, end) + ';';
 if (!block.includes('autoStartPreferenceSet')) throw new Error('store 里没有 autoStartPreferenceSet，改动没落到文件里');
 
 const DEFAULTS = { autoStart: false, autoStartPreferenceSet: false, autoJumpNewSession: true, saveEnabled: true, savePreferenceSet: false, saveCourse: '' };

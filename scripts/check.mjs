@@ -8,6 +8,7 @@ const jsFiles = [
   'extension/page-hook.js',
   'extension/panel.js',
   'extension/archive-import.js',
+  'extension/chatgpt-attachments.js',
   'extension/gemini-adapter.js',
   'extension/gemini-audio-source.js',
   'extension/gemini-prompt.js',

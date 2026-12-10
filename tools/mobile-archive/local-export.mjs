@@ -78,6 +78,7 @@ function chooseTimestamp(payload, timeZone, visibleUserTexts) {
 function messageText(parts) {
   const fragments = [];
   const audio = [];
+  const images = [];
   const addText = (text, audioContext) => {
     if (!text) return;
     fragments.push(text);
@@ -95,7 +96,16 @@ function messageText(parts) {
     if (!asObject(value)) return;
     const type = [value.content_type, value.type, value.modality].filter((x) => typeof x === 'string').join(' ').toLowerCase();
     const isTranscript = /audio[_ -]?transcription|transcript/.test(type);
-    const hasAudioPointer = Object.keys(value).some((key) => /audio|asset_pointer|audio_url/i.test(key));
+    const isImage = /(?:^|[\s_/-])image(?:$|[\s_/-])/.test(type);
+    if (isImage) {
+      const ref = {};
+      for (const key of ['content_type', 'type', 'modality', 'asset_pointer', 'image_url']) {
+        if (typeof value[key] === 'string') ref[key] = value[key];
+      }
+      images.push(ref);
+    }
+    // Keep accepting legacy untyped asset pointers as audio.
+    const hasAudioPointer = Object.keys(value).some((key) => /audio/i.test(key) || (!isImage && /asset_pointer/i.test(key)));
     const isAudio = hasAudioPointer || (!isTranscript && /audio|speech|voice/.test(type));
     let context = audioContext;
     if (isAudio) {
@@ -119,6 +129,7 @@ function messageText(parts) {
   for (const segment of audio) segment.hasTranscript = segment.transcription.some((part) => part.trim().length > 0);
   return {
     text,
+    images,
     audio: audio.map(({ ref, hasTranscript }) => ({ ref, hasTranscript })),
     hasUntranscribedAudio: audio.some((segment) => !segment.hasTranscript)
   };
@@ -183,11 +194,26 @@ function followCurrentBranch(payload) {
   return { nodes, complete: problems.length === 0, problems };
 }
 
+export function collectCurrentBranchAttachments(payload, collect) {
+  const attachments = [];
+  const seen = new Set();
+  for (const { nodeId, node } of followCurrentBranch(payload).nodes) {
+    const message = node.message;
+    const role = message?.author?.role;
+    if ((role !== 'user' && role !== 'assistant') || isHiddenMessage(message, node)) continue;
+    const messageId = typeof message.id === 'string' && message.id ? message.id : nodeId;
+    if (seen.has(messageId)) continue;
+    seen.add(messageId);
+    for (const file of collect(message)) attachments.push({ messageId, file });
+  }
+  return attachments;
+}
+
 function safeText(value) {
   return String(value).replaceAll('\0', '\\0');
 }
 
-function renderMarkdown({ payload, course, time, messages, chain, statusAnomalies, audioWithoutText, ignoredRoles, unansweredTail, version }) {
+function renderMarkdown({ payload, course, time, messages, chain, statusAnomalies, audioWithoutText, imageReferences, ignoredRoles, unansweredTail, version }) {
   const p = zonedParts(time.date, time.timeZone);
   const day = `${p.year}-${p.month}-${p.day}`;
   const weekday = WEEKDAYS[new Date(Date.UTC(+p.year, +p.month - 1, +p.day)).getUTCDay()];
@@ -205,6 +231,7 @@ function renderMarkdown({ payload, course, time, messages, chain, statusAnomalie
     `- 末尾未回复：${unansweredTail ? '是（current_node 对应 user 消息）' : '否'}`,
     `- 消息状态异常：${statusAnomalies.length ? statusAnomalies.map((x) => `${x.role}/${x.messageId}: ${x.status}`).join('；') : '无'}`,
     `- 无文字音频：${audioWithoutText.length ? `${audioWithoutText.length} 条；音频指针未能还原为文字，见下方消息` : '无'}`,
+    ...(imageReferences ? [`- 图片附件：${imageReferences} 条。原始 JSON 保留图片引用。`] : []),
     `- 未归档角色节点：${ignoredRoles}`,
     `- 导出版本：${version}`,
     '',
@@ -219,6 +246,11 @@ function renderMarkdown({ payload, course, time, messages, chain, statusAnomalie
     if (message.hasUntranscribedAudio) {
       lines.push('**音频转写缺失：** 此消息包含音频内容/指针，但快照中没有可用文字转写，不能还原音频内容。', '');
       for (const pointer of message.audio) lines.push(`- 音频信息：\`${JSON.stringify(pointer)}\``);
+      lines.push('');
+    }
+    if (message.images.length) {
+      lines.push('**图片附件：** 原始 JSON 保留图片引用。', '');
+      for (const image of message.images) lines.push(`- 图片信息：\`${JSON.stringify(image)}\``);
       lines.push('');
     }
   }
@@ -281,6 +313,8 @@ export function exportConversation({ payload, course, outputDir, timeZone = 'Eur
   const time = chooseTimestamp(payload, timeZone, messages.filter(m => m.role === 'user').map(m => m.text));
   time.timeZone = timeZone;
   const unansweredTail = messages.at(-1)?.role === 'user';
+  const messagesWithImages = messages.filter((message) => message.images.length);
+  const imageReferences = messagesWithImages.reduce((total, message) => total + message.images.length, 0);
   const completeness = {
     complete: chain.complete,
     chainComplete: chain.complete,
@@ -288,7 +322,8 @@ export function exportConversation({ payload, course, outputDir, timeZone = 'Eur
     assistantMessagesPresent: messages.some((m) => m.role === 'assistant'),
     assistantMessagesMissing: !messages.some((m) => m.role === 'assistant'),
     statusAnomalies,
-    audioWithoutText: audioWithoutText.map((item) => item.messageId)
+    audioWithoutText: audioWithoutText.map((item) => item.messageId),
+    ...(imageReferences ? { imageReferenceMessageIds: messagesWithImages.map((message) => message.id) } : {})
   };
 
   const raw = JSON.stringify(payload, null, 2) + '\n';
@@ -315,7 +350,7 @@ export function exportConversation({ payload, course, outputDir, timeZone = 'Eur
     }
     version = versions.length + 1;
   }
-  const rendered = renderMarkdown({ payload, course, time, messages, chain, statusAnomalies, audioWithoutText, ignoredRoles, unansweredTail, version });
+  const rendered = renderMarkdown({ payload, course, time, messages, chain, statusAnomalies, audioWithoutText, imageReferences, ignoredRoles, unansweredTail, version });
   const mdHash = sha256(rendered.markdown);
   let markdownPath = prior?.markdownPath;
   if (!markdownPath || !existsSync(markdownPath) || readFileSync(markdownPath, 'utf8') !== rendered.markdown) {
@@ -343,7 +378,8 @@ export function exportConversation({ payload, course, outputDir, timeZone = 'Eur
       assistant: messages.filter((m) => m.role === 'assistant').length,
       messageStatusAnomalies: statusAnomalies.length,
       audioWithoutText: audioWithoutText.length,
-      ignoredRoles
+      ignoredRoles,
+      ...(imageReferences ? { imageReferences } : {})
     },
     completeness,
     unansweredTail
