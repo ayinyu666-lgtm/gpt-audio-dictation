@@ -83,7 +83,7 @@ Copy-Item -LiteralPath (Join-Path $root "mobile\app") -Destination (Join-Path $m
 
 $writerStage = Join-Path $fullRoot "writer"
 New-Item -ItemType Directory -Path $writerStage -Force | Out-Null
-foreach ($file in @("writer.mjs", "start-writer.bat", "install-autostart.bat", "remove-autostart.bat")) {
+foreach ($file in @("writer.mjs", "app-audio.mjs", "AudioCapture.cs", "start-writer.bat", "install-autostart.bat", "remove-autostart.bat")) {
   Copy-Item -LiteralPath (Join-Path $root ("writer\" + $file)) -Destination (Join-Path $writerStage $file) -Force
 }
 Copy-Item -LiteralPath (Join-Path $root "writer\config.example.json") -Destination (Join-Path $writerStage "config.json") -Force
@@ -100,7 +100,7 @@ $forbidden = Get-ChildItem -LiteralPath $fullRoot -Recurse -File | Where-Object 
 }
 if ($forbidden) { throw "Private artifact found in release staging: " + (($forbidden | ForEach-Object FullName) -join ", ") }
 
-$textExtensions = @(".md", ".json", ".mjs", ".js", ".java", ".bat", ".cmd", ".ps1", ".sh", ".yml", ".yaml", ".xml", ".gradle", ".properties", ".txt", ".py")
+$textExtensions = @(".md", ".json", ".mjs", ".js", ".html", ".cs", ".java", ".bat", ".cmd", ".ps1", ".sh", ".yml", ".yaml", ".xml", ".gradle", ".properties", ".txt", ".py")
 $privateTextPatterns = @(
   '(?i)[A-Z]:[\\/]+Users[\\/]+(?!<|%)[^\\/]+[\\/]+(?:Desktop|Documents|Downloads|OneDrive|AppData)[\\/]',
   '(?i)[A-Z]:[\\/]+AI[\\/]',

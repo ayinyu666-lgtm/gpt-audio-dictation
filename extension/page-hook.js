@@ -4,7 +4,7 @@
  * 做四件事：
  *  1. 挂钩 navigator.mediaDevices.getUserMedia。ChatGPT 的「听写」正是用这个取麦克风，
  *     我们在它拿到的那一路 MediaStream 上挂 AnalyserNode，于是能读到它"正在录的那一路"音频电平。
- *     不额外占用麦克风，也不需要系统音频回环，更不用去猜网页上那条波形。
+ *     选择共享音频时只向听写传递所选音轨，不打开麦克风。
  *  2. 读页面状态、点按钮（听写 / 转录并发送 / 发送）。
  *  3. 跑自动循环：开录 → 判断该收口 → 发送 → 立刻开下一段。
  *  4. 通过 window.postMessage 和扩展的界面侧通信。
@@ -165,14 +165,23 @@
   let openChatIntent = null;
   let expectedNewChat = false;
   let pageStartupAllowed = true;
-  const sharedAudio = gemini && window.__gadCreateGeminiAudioSource?.({
+  const sharedAudio = window.__gadCreateAudioSource?.({
     onChange: postStatus,
-    onLost: () => api.stop()
+    onLost: reason => api.stop(reason)
   });
   if (sharedAudio) {
-    window.addEventListener('gad:choose-gemini-audio', () => {
+    window.addEventListener('gad:choose-audio', () => {
       if (!S.running && navigator.userActivation?.isActive) void sharedAudio.choose();
     });
+    window.addEventListener('gad:refresh-mics', () => {
+      if (!S.running && navigator.userActivation?.isActive) void sharedAudio.refreshMics(true);
+    });
+    for (const type of ['gad:app-selecting', 'gad:app-ready', 'gad:app-error']) {
+      window.addEventListener(type, event => {
+        if (!S.running || type === 'gad:app-error') sharedAudio.appEvent(event);
+      });
+    }
+    void sharedAudio.refreshMics();
     window.addEventListener('pagehide', () => {
       if (S.running && sharedAudio.status().shared) api.stop();
       else sharedAudio.release();
@@ -433,6 +442,15 @@
       case 'stop':
         api.stop(d.payload && d.payload.reason);
         break;
+      case 'setAudioMode':
+      case 'setMicDevice':
+        if (!S.running && sharedAudio) {
+          pageStartupAllowed = false;
+          S.micError = '';
+          if (d.type === 'setAudioMode') sharedAudio.setMode(d.payload?.mode);
+          else sharedAudio.setMicDevice(d.payload?.deviceId);
+        }
+        break;
       case 'releaseSharedAudio':
         if (!S.running) sharedAudio?.release();
         break;
@@ -584,11 +602,25 @@
       syncRecordingRoute();
       const mic = routeMic;
       const run = activeRun;
-      const useShared = !constraints.video && run && sharedAudio?.status().shared;
+      const source = sharedAudio?.status();
+      const useShared = run && source && source.mode !== 'mic';
       let stream;
       mic.pending += 1;
       try {
-        stream = useShared ? sharedAudio.createInput() : await original(constraints);
+        if (useShared) {
+          if (constraints.video) throw new DOMException('Audio only', 'NotSupportedError');
+          stream = sharedAudio.createInput();
+        } else {
+          const device = run && source?.deviceId;
+          stream = await original(device ? {
+            ...constraints, audio: { ...constraints.audio, deviceId: { exact: device } }
+          } : constraints);
+          if (run && run !== activeRun && sharedAudio) {
+            stream.getTracks?.().forEach(track => track.stop());
+            throw new DOMException('Recording stopped', 'AbortError');
+          }
+          if (run) sharedAudio?.watchMic(stream);
+        }
       } catch (error) {
         syncRecordingRoute();
         if (mic === routeMic && run && run === activeRun) {
@@ -596,6 +628,10 @@
           if (S.micError !== message) log('warn', message);
           S.micError = message;
           S.nextStartAt = now() + 2000;
+          if (useShared || source?.deviceId) {
+            sharedAudio.release(message);
+            api.stop(message);
+          }
         }
         throw error;
       } finally {
@@ -1036,7 +1072,17 @@
     start(reason, automatic = false) {
       syncRecordingRoute();
       pageStartupAllowed = false;
-      if (S.running || sharedAudio?.status().selecting) return;
+      if (S.running || (sharedAudio && !sharedAudio.status().ready)) return;
+      const input = sharedAudio?.status();
+      if (input && (input.mode !== 'mic' || input.deviceId)) {
+        const ui = readUi();
+        if (routeMic.pending || ui.recording || ui.dictationStarting) {
+          // A manual recording already owns a different stream. Never adopt it
+          // as though it came from the user's newly selected source.
+          sharedAudio.release('网页已有录音，请先结束该录音再选择音源。');
+          return;
+        }
+      }
       S.running = true;
       S.autoStarted = automatic;
       activeRun = {};

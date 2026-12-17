@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "GPT Audio Dictation",
-  "version": "1.5.4",
+  "version": "1.6.0",
   "description": "Automate ChatGPT and Gemini web dictation, segment long audio, and archive paired transcripts locally. Windows-first.",
   "homepage_url": "https://github.com/ayinyu666-lgtm/gpt-audio-dictation",
   "minimum_chrome_version": "116",
@@ -28,6 +28,12 @@
   "background": {
     "service_worker": "background.js"
   },
+  "web_accessible_resources": [
+    {
+      "resources": ["app-audio-frame.html", "app-audio-processor.js"],
+      "matches": ["https://chatgpt.com/*", "https://chat.openai.com/*", "https://gemini.google.com/*"]
+    }
+  ],
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
@@ -40,6 +46,7 @@
         "https://chat.openai.com/*"
       ],
       "js": [
+        "audio-source.js",
         "page-hook.js"
       ],
       "run_at": "document_start",
@@ -54,6 +61,7 @@
       "js": [
         "chatgpt-attachments.js",
         "archive-import.js",
+        "app-audio.js",
         "panel.js"
       ],
       "run_at": "document_idle",
@@ -67,7 +75,7 @@
       "js": [
         "gemini-prompt.js",
         "gemini-adapter.js",
-        "gemini-audio-source.js",
+        "audio-source.js",
         "page-hook.js"
       ],
       "run_at": "document_start",
@@ -80,6 +88,7 @@
       ],
       "js": [
         "gemini-prompt.js",
+        "app-audio.js",
         "panel.js"
       ],
       "run_at": "document_idle",

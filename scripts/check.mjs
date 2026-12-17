@@ -10,9 +10,15 @@ const jsFiles = [
   'extension/archive-import.js',
   'extension/chatgpt-attachments.js',
   'extension/gemini-adapter.js',
-  'extension/gemini-audio-source.js',
+  'extension/audio-source.js',
+  'extension/app-audio.js',
+  'extension/app-audio-worker.js',
+  'extension/app-audio-frame.js',
+  'extension/app-audio-stream.js',
+  'extension/app-audio-processor.js',
   'extension/gemini-prompt.js',
   'writer/writer.mjs',
+  'writer/app-audio.mjs',
   'tools/mobile-archive/archive.mjs',
   'tools/mobile-archive/cli.mjs',
   'tools/mobile-archive/browser-client.mjs',
@@ -35,5 +41,10 @@ for (const relative of jsFiles) {
 const manifest = JSON.parse(readFileSync(path.join(root, 'extension/manifest.json'), 'utf8'));
 if (manifest.manifest_version !== 3) throw new Error('extension must use Manifest V3');
 if (!manifest.version || !manifest.name) throw new Error('manifest name/version missing');
+const pkg = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
+const writer = readFileSync(path.join(root, 'writer/writer.mjs'), 'utf8');
+if (pkg.version !== manifest.version || !writer.includes(`const SERVICE_VERSION = '${manifest.version}';`)) {
+  throw new Error('Desktop package, Writer and extension versions must match');
+}
 
 console.log(`checks passed: ${jsFiles.length} JavaScript files, manifest ${manifest.version}`);

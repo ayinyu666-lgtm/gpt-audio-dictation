@@ -25,7 +25,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH = path.join(HERE, 'config.json');
 const LOG_DIR = path.join(HERE, 'logs');
 const TELEMETRY_FILE = path.join(LOG_DIR, 'telemetry.jsonl');
-const SERVICE_VERSION = '1.5.4';
+const SERVICE_VERSION = '1.6.0';
 const STARTED_AT = new Date().toISOString();
 const SAVE_BODY_LIMIT = 4_000_000;
 const WEB_ORIGINS = new Set(['https://chatgpt.com', 'https://chat.openai.com']);
@@ -874,6 +874,20 @@ let config = loadConfig();
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
+  if (url.pathname === '/app-audio') {
+    try {
+      const { handleAppAudio } = await import('./app-audio.mjs');
+      return await handleAppAudio(req, res, EXTENSION_ORIGIN);
+    } catch {
+      if (res.destroyed) return;
+      if (res.headersSent) return res.destroy();
+      res.writeHead(500, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store'
+      });
+      return res.end(JSON.stringify({ error: '无法启动应用音频服务，请检查本地 Writer 文件' }));
+    }
+  }
   const origin = req.headers.origin;
   if (!allowsWriterOrigin(origin, url.pathname)) {
     return json(res, 403, { ok: false, error: '该网页无法访问本地落盘服务' });

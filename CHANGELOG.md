@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.6.0 - 2026-12-17
+
+- Added the same audio source selector to ChatGPT and Gemini on desktop. Choose a microphone, all computer audio, one browser tab or a Windows application.
+- Added a Windows 11 application picker to Writer. Each session requires explicit confirmation. Audio from the selected process and its children streams locally to the extension without being written to a file.
+- Kept the selected source across dictation segments. The extension stops when sharing ends and never switches to a microphone on failure. Tab selection rejects a screen or window even if the browser supplies audio.
+- Show the current source in both panel sizes. Live level readings are available under calibration.
+- Upgrade the Windows package and restart Writer to use app capture. Keep your existing `writer/config.json`. Android remains at 0.9.12.
+
 ## 1.5.4 - 2026-12-10
 
 - Fixed missing desktop transcripts in long ChatGPT conversations. The extension tracks the submitted message by its ID so it can save the matching reply when older turns scroll out of the page.

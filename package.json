@@ -1,11 +1,12 @@
 {
   "name": "gpt-audio-dictation",
-  "version": "1.5.4",
+  "version": "1.6.0",
   "private": true,
   "description": "Continuous dictation for ChatGPT and Gemini on web and Android, with local transcript archiving.",
   "license": "MIT",
   "scripts": {
     "check": "node scripts/check.mjs",
+    "test:audio": "node --test tools/dev/audio-source.test.mjs tools/dev/audio-panel.test.mjs tools/dev/app-audio-relay.test.mjs tools/dev/recording-start.test.mjs tools/dev/writer-app-audio.test.mjs",
     "test:archive": "node tools/mobile-archive/test.mjs",
     "test:archive:export": "node tools/mobile-archive/local-export.test.mjs",
     "pack": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1"

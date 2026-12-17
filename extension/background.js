@@ -5,11 +5,12 @@
  *  3. 本地接力：把页面侧收上来的文本和运行状态转发给本地小服务；
  *     失败结果原样交回面板，由面板保留队列并按可重试状态处理
  *
- * service worker 被回收不影响录音主链——所有判断和点击都在页面脚本里。
+ * 录音判断和点击在页面脚本里。指定 Windows 应用时由后台接收本机音频。
  */
 
 const CHATGPT_MATCHES = ['https://chatgpt.com/*', 'https://chat.openai.com/*'];
 const WRITER_URL = 'http://127.0.0.1:8799';
+if (typeof importScripts === 'function') importScripts('app-audio-stream.js', 'app-audio-worker.js');
 const RECORDER_KEY = 'gadActiveRecorderTabId';
 let activeRecorderTabFallback = null;
 

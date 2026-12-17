@@ -449,8 +449,8 @@
     .chip.on { color: #3ddc84; }
     .chip.off { color: #ff5d5d; }
     .chip.warn { color: #ffb020; }
-    .minimeter { flex: 1 1 auto; height: 5px; background: #0b0e13; border-radius: 99px; overflow: hidden; min-width: 54px; position: relative; }
-    .minimeter i { display: block; height: 100%; width: 0; background: linear-gradient(90deg,#2563eb,#3ddc84); }
+    .miniSource { flex: 1 1 auto; min-width: 36px; overflow: hidden; text-overflow: ellipsis; }
+    .minirow > button { flex-shrink: 0; }
     button {
       all: unset; cursor: pointer; text-align: center; padding: 7px 9px; border-radius: 8px;
       background: #232936; border: 1px solid #303748; color: #e8ebf0; font-size: 12.5px;
@@ -464,6 +464,17 @@
     button.tiny { padding: 3px 8px; font-size: 11.5px; border-radius: 6px; }
     .row { display: flex; gap: 7px; }
     .row > button { flex: 1 1 0; }
+    .audioRow { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .audioRow label { color: #97a0b0; font-size: 11.5px; }
+    .audioRow select {
+      max-width: 100%; min-width: 0; padding: 3px 6px; color-scheme: dark;
+      background: #0e1116; border: 1px solid #2b3140; border-radius: 6px; color: #e8ebf0;
+      font: inherit; font-size: 11.5px;
+    }
+    .audioRow select:disabled { opacity: .6; }
+    .audioRow[hidden], button[hidden] { display: none; }
+    .audioStatus { overflow-wrap: anywhere; }
+    .audioStatus.warn { color: #ffb020; }
     .meter { position: relative; height: 18px; background: #0b0e13; border: 1px solid #2b3140; border-radius: 6px; overflow: hidden; }
     .meter .fill { position: absolute; inset: 0 auto 0 0; width: 0; background: linear-gradient(90deg,#1f6feb,#3ddc84); transition: width .08s linear; }
     .meter .thr { position: absolute; top: 0; bottom: 0; width: 2px; background: #ffb020; }
@@ -557,15 +568,13 @@
   head.append(dot, name, stateText, grow, btnMini, btnClose);
 
   const minirow = el('div', 'minirow');
-  const miniMeter = el('div', 'minimeter');
-  const miniFill = el('i');
-  miniMeter.appendChild(miniFill);
+  const miniSource = el('span', 'chip miniSource');
   const chipSave = el('button', 'chip chipbutton', '落盘?');
   chipSave.title = '本地落盘服务状态 + 落盘开关';
   const chipAgg = el('span', 'chip', '激 -');
   chipAgg.title = '当前生效的发送激进程度';
   const btnMiniToggle = el('button', 'tiny', '开始');
-  minirow.append(chipSave, chipAgg, miniMeter, btnMiniToggle);
+  minirow.append(chipSave, chipAgg, miniSource, btnMiniToggle);
 
   const body = el('div', 'body');
 
@@ -574,9 +583,26 @@
   const btnStart = el('button', 'primary', '开始');
   const btnStop = el('button', '', '停止');
   rowActions.append(btnStart, btnStop);
-  const btnSharedAudio = el('button', '', '共享电脑音频');
-  const sharedAudioStatus = el('div', 'hint');
-  if (isGemini) rowActions.append(btnSharedAudio);
+  const audioRow = el('div', 'audioRow');
+  const audioLabel = el('label');
+  const audioMode = el('select');
+  audioMode.id = audioLabel.htmlFor = 'gad-audio-mode';
+  const audioModes = ['mic', 'system', 'tab', 'app'];
+  for (const mode of audioModes) {
+    const option = el('option');
+    option.value = mode;
+    audioMode.appendChild(option);
+  }
+  const btnChooseAudio = el('button', 'tiny');
+  const btnReleaseAudio = el('button', 'tiny');
+  audioRow.append(audioLabel, audioMode, btnChooseAudio, btnReleaseAudio);
+
+  const micRow = el('div', 'audioRow');
+  const micDevice = el('select');
+  const btnRefreshMics = el('button', 'tiny');
+  micRow.append(micDevice, btnRefreshMics);
+  const sharedAudioStatus = el('div', 'hint audioStatus');
+  sharedAudioStatus.setAttribute('role', 'status');
 
   const setupRow = el('div', 'sec');
   const setupTitle = el('div', 'stateRow');
@@ -587,7 +613,7 @@
   const btnSetupRoot = el('button', 'primary', '选择保存文件夹');
   setupRow.append(setupTitle, setupText, btnSetupRoot);
 
-  // 电平
+  // 高级参数里的校准读数
   const meterWrap = el('div');
   const meter = el('div', 'meter');
   const meterFill = el('div', 'fill');
@@ -783,9 +809,11 @@
   const secPolicy = el('div', 'sec');
   secPolicy.append(el('h4', '', '自动分段与偏置'), fAgg);
 
-  const secNoise = el('div', 'sec');
-  secNoise.append(
-    el('h4', '', '静音判定（自适应，系数可调）'),
+  const secNoise = el('details');
+  const noiseFields = el('div', 'fields');
+  secNoise.append(el('summary', '', '静音判定与校准'), noiseFields);
+  noiseFields.append(
+    meterWrap,
     noiseLive,
     field('阈值 = 本底 ×', numFloorFactor),
     field('且不高于 大声 ×', numLoudCap),
@@ -858,7 +886,7 @@
   const secArchive = archiveSection ? archiveSection.section : el('div', 'sec', '归档模块未加载');
 
   body.append(
-    setupRow, rowActions, ...(isGemini ? [sharedAudioStatus] : []), meterWrap, grid, why,
+    setupRow, audioRow, micRow, sharedAudioStatus, rowActions, grid, why,
     secPolicy, secNoise, secSave, secArchive, secAuto,
     adv,
     el('div', 'hint', '分段记录'), segsBox,
@@ -972,6 +1000,103 @@
 
   const fmt = (ms) => (ms >= 60000 ? (ms / 60000).toFixed(1) + 'min' : (ms / 1000).toFixed(1) + 's');
 
+  const audioUi = {
+    'zh-CN': {
+      source: '音源', mic: '麦克风', system: '电脑全部声音', tab: '指定浏览器标签页', app: '指定 Windows 应用',
+      defaultMic: '默认麦克风', refresh: '刷新麦克风', choose: '选择', chooseAgain: '重选', cancel: '取消',
+      release: '断开', selecting: '正在选择音源…', unavailable: '音源未就绪',
+      systemHelp: '选择整个屏幕，并勾选共享系统音频。', tabHelp: '选择标签页，并勾选共享该标签页的音频。',
+      appHelp: '选择要录制声音的 Windows 应用。',
+      guide: '6. 在「音源」中选择麦克风或其他声音来源，选好后点「开始」。', start: '开始', stop: '停止'
+    },
+    'de-DE': {
+      source: 'Audioquelle', mic: 'Mikrofon', system: 'Gesamter PC-Ton', tab: 'Bestimmter Browser-Tab', app: 'Bestimmte Windows-App',
+      defaultMic: 'Standardmikrofon', refresh: 'Mikrofone aktualisieren', choose: 'Auswählen', chooseAgain: 'Neu wählen',
+      cancel: 'Abbrechen', release: 'Trennen', selecting: 'Audioquelle wird ausgewählt …', unavailable: 'Audioquelle nicht bereit',
+      systemHelp: 'Den gesamten Bildschirm wählen und Systemton freigeben.', tabHelp: 'Einen Tab wählen und seinen Ton freigeben.',
+      appHelp: 'Die Windows-App auswählen, deren Ton aufgenommen werden soll.',
+      guide: '6. Audioquelle auswählen und dann auf „Start“ klicken.', start: 'Start', stop: 'Stopp'
+    },
+    'en-US': {
+      source: 'Audio source', mic: 'Microphone', system: 'All computer audio', tab: 'Specific browser tab', app: 'Specific Windows app',
+      defaultMic: 'Default microphone', refresh: 'Refresh microphones', choose: 'Select', chooseAgain: 'Select again', cancel: 'Cancel',
+      release: 'Disconnect', selecting: 'Selecting audio source…', unavailable: 'Audio source not ready',
+      systemHelp: 'Choose your entire screen and enable system audio sharing.',
+      tabHelp: 'Choose a browser tab and enable audio sharing for it.', appHelp: 'Choose the Windows app to record audio from.',
+      guide: '6. Select an audio source, then select Start.', start: 'Start', stop: 'Stop'
+    }
+  };
+  const audioText = () => audioUi[settings.uiLanguage] || audioUi['zh-CN'];
+  const isAudioReady = (st) => st?.sharedAudio?.ready === true && !st.sharedAudio.selecting;
+  const canEditAudio = () => !!status?.sharedAudio && !status.running && !status.sharedAudio.selecting;
+
+  function renderAudio(st) {
+    const t = audioText();
+    const audio = st.sharedAudio;
+    const mode = audioModes.includes(audio?.mode) ? audio.mode : 'mic';
+    const isMic = mode === 'mic';
+    const selecting = !!audio?.selecting;
+    const ready = isAudioReady(st);
+    const canEdit = canEditAudio();
+
+    audioLabel.textContent = t.source;
+    for (const option of audioMode.options) {
+      if (option.textContent !== t[option.value]) option.textContent = t[option.value];
+    }
+    if (audioMode.value !== mode) audioMode.value = mode;
+    audioMode.disabled = !canEdit;
+    micRow.hidden = !isMic;
+    micDevice.disabled = !canEdit;
+    micDevice.setAttribute('aria-label', t.mic);
+    btnRefreshMics.textContent = t.refresh;
+    btnRefreshMics.disabled = !canEdit;
+
+    if (isMic) {
+      const devices = Array.isArray(audio?.devices) ? audio.devices.filter((device) =>
+        typeof device?.deviceId === 'string' && device.deviceId && device.deviceId !== 'default') : [];
+      const deviceId = audio?.deviceId === 'default' ? '' : audio?.deviceId || '';
+      const options = [['', t.defaultMic], ...devices.map((device, index) => [
+        device.deviceId, device.label || `${t.mic} ${index + 1}`
+      ])];
+      if (deviceId && !options.some(([id]) => id === deviceId)) {
+        options.push([deviceId, audio?.label || t.unavailable]);
+      }
+      const signature = JSON.stringify(options);
+      if (micDevice.dataset.options !== signature) {
+        micDevice.replaceChildren(...options.map(([id, label]) => {
+          const option = el('option', '', label);
+          option.value = id;
+          return option;
+        }));
+        micDevice.dataset.options = signature;
+      }
+      if (micDevice.value !== deviceId) micDevice.value = deviceId;
+    }
+
+    btnChooseAudio.hidden = isMic || selecting || (mode === 'app' && !!audio?.shared);
+    btnChooseAudio.disabled = !canEdit || (mode === 'app' && typeof window.__gadStartAppAudio !== 'function');
+    btnChooseAudio.textContent = audio?.shared ? t.chooseAgain : t.choose;
+    btnReleaseAudio.hidden = isMic || (!audio?.shared && !selecting);
+    btnReleaseAudio.disabled = !!st.running;
+    btnReleaseAudio.textContent = selecting ? t.cancel : t.release;
+
+    const source = audio?.label || t[mode];
+    const message = audio?.message || (selecting ? t.selecting
+      : ready ? '' : audio && !isMic ? t[mode + 'Help'] : t.unavailable);
+    const description = message && message !== source ? `${source} · ${message}` : source;
+    sharedAudioStatus.classList.toggle('warn', !ready);
+    if (sharedAudioStatus.textContent !== description) sharedAudioStatus.textContent = description;
+    miniSource.textContent = ready ? source : `⚠ ${source}`;
+    miniSource.title = description;
+    miniSource.classList.toggle('warn', !ready);
+
+    btnStart.disabled = !!st.running || !ready;
+    btnStop.disabled = !st.running;
+    btnMiniToggle.disabled = !st.running && !ready;
+    btnMiniToggle.textContent = st.running ? t.stop : t.start;
+    btnStart.title = btnMiniToggle.title = ready || st.running ? '' : description;
+  }
+
   function render() {
     const st = status || {};
     const waitingToRecord = st.running && (st.state === 'idle' || st.state === 'waiting');
@@ -981,20 +1106,7 @@
     dot.className = 'dot ' + (micError ? 'error' : st.state || 'off');
     stateText.textContent = micError ? '麦克风异常' : micStarting ? '等待麦克风' : st.stateLabel || '—';
     stateText.title = micStatus;
-    btnStart.disabled = !!st.running || !!st.sharedAudio?.selecting;
-    btnStop.disabled = !st.running;
-    btnMiniToggle.disabled = !!st.sharedAudio?.selecting;
-    btnMiniToggle.textContent = st.running ? '停止' : '开始';
-    if (isGemini) {
-      const audio = st.sharedAudio;
-      btnSharedAudio.disabled = !audio || !!st.running || !!audio.selecting;
-      btnSharedAudio.textContent = audio?.shared ? '取消音频共享' : '共享电脑音频';
-      sharedAudioStatus.textContent = audio?.message || (audio?.selecting
-        ? '请在浏览器弹窗中勾选共享音频。桌面游戏选择整个屏幕，网页视频可以单独选标签页。'
-        : audio?.shared
-          ? (audio.surface === 'browser' ? '已共享所选标签页的声音' : '已共享电脑播放的声音') + '。点「开始」录音。'
-          : '当前音源为麦克风。录游戏或电脑里播放的声音，请先共享电脑音频。');
-    }
+    renderAudio(st);
 
     const rms = st.rms || 0;
     const thr = st.threshold || 0.012;
@@ -1002,7 +1114,6 @@
     const scale = Math.max(0.05, thr * 4, (st.loud || 0) * 1.2, rms * 1.15);
     meterFill.style.width = Math.min(100, (rms / scale) * 100) + '%';
     meterThr.style.left = Math.min(99, (thr / scale) * 100) + '%';
-    miniFill.style.width = Math.min(100, (rms / scale) * 100) + '%';
 
     // 小条上的两个实用指标：落盘到底活着没有、当前激进程度是多少
     const effAgg = (st.tuning && st.tuning.effectiveAgg != null)
@@ -1069,7 +1180,7 @@
       }
     }
     subL.textContent = '电平 ' + rms.toFixed(3) + (st.peak ? ' 峰' + st.peak.toFixed(2) : '') +
-      (st.micReady ? '' : '（未挂上麦克风）');
+      (st.micReady ? '' : '（尚无录音输入）');
     subR.textContent = '阈值 ' + thr.toFixed(3) +
       (st.floor != null ? '　本底 ' + Number(st.floor).toFixed(3) : '') +
       (st.loud != null ? '　大声 ' + Number(st.loud).toFixed(3) : '');
@@ -1230,13 +1341,44 @@
 
   /* ----------------------------- 交互 ----------------------------- */
 
-  btnStart.onclick = () => send('start');
+  function startFromPanel() {
+    const audio = status?.sharedAudio;
+    if (!status?.running && isAudioReady(status) && audioMode.value === (audio.mode || 'mic') &&
+        (audio.mode !== 'mic' || micDevice.value === (audio.deviceId === 'default' ? '' : audio.deviceId || ''))) {
+      send('start');
+    }
+  }
+  btnStart.onclick = startFromPanel;
   btnStop.onclick = () => send('stop');
-  btnSharedAudio.onclick = () => {
-    if (status?.sharedAudio?.shared) send('releaseSharedAudio');
-    else window.dispatchEvent(new Event('gad:choose-gemini-audio'));
+  audioMode.onchange = () => {
+    if (canEditAudio() && audioModes.includes(audioMode.value)) send('setAudioMode', { mode: audioMode.value });
   };
-  btnMiniToggle.onclick = () => send(status && status.running ? 'stop' : 'start');
+  micDevice.onchange = () => {
+    if (canEditAudio() && status.sharedAudio.mode === 'mic') send('setMicDevice', { deviceId: micDevice.value });
+  };
+  btnRefreshMics.onclick = () => {
+    if (canEditAudio() && status.sharedAudio.mode === 'mic') window.dispatchEvent(new Event('gad:refresh-mics'));
+  };
+  btnChooseAudio.onclick = (event) => {
+    if (!canEditAudio()) return;
+    const mode = status.sharedAudio.mode;
+    if (audioMode.value !== mode) return;
+    if (mode === 'app') {
+      if (event.isTrusted && typeof window.__gadStartAppAudio === 'function') window.__gadStartAppAudio();
+    } else if (mode === 'system' || mode === 'tab') {
+      window.dispatchEvent(new Event('gad:choose-audio'));
+    }
+  };
+  btnReleaseAudio.onclick = () => {
+    const audio = status?.sharedAudio;
+    if (!status?.running && audio && audio.mode !== 'mic' && (audio.shared || audio.selecting)) {
+      send('releaseSharedAudio');
+    }
+  };
+  btnMiniToggle.onclick = () => {
+    if (status?.running) send('stop');
+    else startFromPanel();
+  };
   btnMini.onclick = () => { settings.mini = !settings.mini; root.classList.toggle('mini', settings.mini); saveSettings(); keepClearSoon(); };
   btnClose.onclick = () => { settings.showPanel = false; host.style.display = 'none'; saveSettings(); };
   btnCal.onclick = () => { send('calibrate'); log_local('info', '已请求按当前环境校准静音阈值'); };
@@ -1478,17 +1620,12 @@
       btnCopyPrompt.textContent = { 'de-DE': 'Gemini-Regeln kopieren', 'en-US': 'Copy Gemini instructions' }[lang] || '复制 Gemini 首条规则';
       promptHint.textContent = { 'de-DE': 'Regeln für neue Gemini-Chats', 'en-US': 'Instructions sent to each new Gemini chat' }[lang] || '每个 Gemini 新会话发送完整处理规则，可单独编辑。';
     }
-    const sharedGuide = {
-      'de-DE': '6. Für PC-Ton die Systemaudio-Freigabe öffnen, den ganzen Bildschirm wählen, die Audiofreigabe einschalten und danach auf Start klicken.',
-      'en-US': '6. To record PC audio, open audio sharing, choose the entire screen, enable system audio, then select Start.',
-      'zh-CN': '6. 录电脑播放的声音时，先点「共享电脑音频」，选整个屏幕并勾选共享音频，再点「开始」。'
-    };
-    guide.textContent = isGemini
-      ? t.guide.replaceAll('ChatGPT', 'Gemini').replaceAll('GPT', 'Gemini') + '\n' + (sharedGuide[lang] || sharedGuide['zh-CN'])
-      : t.guide;
+    const siteGuide = isGemini ? t.guide.replaceAll('ChatGPT', 'Gemini').replaceAll('GPT', 'Gemini') : t.guide;
+    guide.textContent = siteGuide + '\n' + audioText().guide;
     guideToggle.textContent = settings.guideOpen === false ? t.guideToggleClosed : t.guideToggleOpen;
     langLabel.textContent = t.target;
     uiLabel.textContent = t.ui;
+    renderAudio(status || {});
   }
   uiSel.onchange = () => { settings.uiLanguage = uiSel.value; saveSettings(); applyUiLanguage(); };
   guideToggle.onclick = () => {

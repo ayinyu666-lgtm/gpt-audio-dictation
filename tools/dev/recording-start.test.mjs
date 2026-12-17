@@ -6,6 +6,9 @@ import { runInNewContext } from 'node:vm';
 const hook = readFileSync(new URL('../../extension/page-hook.js', import.meta.url), 'utf8');
 
 function mockPage({
+  inputMode,
+  inputReady = true,
+  inputDevice = '',
   waitForPermission = false,
   waitForAudioContext = false,
   pathname = '/c/recording-test',
@@ -77,9 +80,14 @@ function mockPage({
       if (promotePrompt) navigate(typeof promotePrompt === 'string' ? promotePrompt : '/c/prompt-created-chat');
     }
   };
+  const nativeInputs = [];
+  let sharedInputs = 0;
   const navigator = {
     mediaDevices: {
-      getUserMedia: () => waitForPermission && starts === 1 ? permission.promise : Promise.resolve(stream)
+      getUserMedia: constraints => {
+        nativeInputs.push(constraints);
+        return waitForPermission && starts === 1 ? permission.promise : Promise.resolve(stream);
+      }
     }
   };
   const document = {
@@ -113,7 +121,13 @@ function mockPage({
     }
   };
   const window = {
+    __gadCreateAudioSource: inputMode ? () => ({
+      status: () => ({ mode: inputMode, ready: inputReady, shared: inputReady && inputMode !== 'mic', deviceId: inputDevice }),
+      createInput: () => { sharedInputs++; return stream; },
+      refreshMics() {}, watchMic() {}, release() {}
+    }) : undefined,
     addEventListener(type, callback) {
+      if (inputMode && type !== 'message') return;
       assert.equal(type, 'message');
       receiveMessage = callback;
     },
@@ -178,6 +192,8 @@ function mockPage({
     navigate,
     permission,
     stream,
+    nativeInputs,
+    sharedInputs: () => sharedInputs,
     pageError: () => pageError,
     resumeCount: () => resumes,
     snapshot: () => window.__gadMain.api.snapshot(),
@@ -203,6 +219,33 @@ function mockPage({
     }
   };
 }
+
+test('all non-microphone modes feed dictation without calling the real microphone', async () => {
+  for (const inputMode of ['app', 'system', 'tab']) {
+    const page = mockPage({ inputMode });
+    page.command('start');
+    await page.advanceBy(1000);
+    assert.equal(page.snapshot().state, 'recording');
+    assert.equal(page.sharedInputs(), 1);
+    assert.equal(page.nativeInputs.length, 0);
+    const missing = mockPage({ inputMode, inputReady: false });
+    missing.command('config', { autoStart: true, autoStartPreferenceSet: true });
+    missing.command('start');
+    await missing.advanceBy(6000);
+    assert.equal(missing.snapshot().running, false);
+    assert.equal(missing.nativeInputs.length, 0);
+    assert.equal(missing.counts().starts, 0);
+  }
+});
+
+test('an explicit microphone uses the exact device and retains the native recording path', async () => {
+  const page = mockPage({ inputMode: 'mic', inputDevice: 'usb' });
+  page.command('start');
+  await page.advanceBy(1000);
+  assert.equal(page.snapshot().state, 'recording');
+  assert.equal(page.nativeInputs[0].audio.deviceId.exact, 'usb');
+  assert.equal(page.sharedInputs(), 0);
+});
 
 test('manual Start drives native dictation before the watchdog and samples the stream', async () => {
   const page = mockPage();

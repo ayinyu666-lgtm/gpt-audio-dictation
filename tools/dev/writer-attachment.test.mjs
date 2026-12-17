@@ -63,7 +63,7 @@ before(async () => {
   for (let attempt = 0; attempt < 100; attempt += 1) {
     const ping = await fetch(base + '/ping').then((r) => r.json()).catch(() => null);
     if (ping?.service === 'gpt-auto-dictation-writer') {
-      assert.equal(ping.version, '1.5.4');
+      assert.equal(ping.version, '1.6.0');
       return;
     }
     await delay(50);
